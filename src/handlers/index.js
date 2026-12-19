@@ -1,4 +1,5 @@
 import { handleApprovalDecided } from "./approvalDecided.js";
+import { handlePackingReport } from "./packingReport.js";
 import { handleRefundSettled } from "./refundSettled.js";
 import { handleTicketCreated } from "./ticketCreated.js";
 
@@ -33,19 +34,12 @@ function checkBusinessDuplicate({ kind, payload, store }) {
   return null;
 }
 
-function unimplementedHandler({ envelope }) {
-  return {
-    status: "rejected",
-    summary: `Delivery kind '${envelope.kind}' handler is not yet implemented (FR-1).`,
-  };
-}
-
 export function createHandlers(overrides = {}) {
   return {
     "ticket.created": handleTicketCreated,
     "approval.decided": handleApprovalDecided,
     "refund.settled": handleRefundSettled,
-    "schedule.packing_report": unimplementedHandler,
+    "schedule.packing_report": handlePackingReport,
     ...overrides,
   };
 }
