@@ -52,7 +52,7 @@ describe("WF-5: approval gates, dual approvals, and approval.decided handling", 
         case "payments_get":
           return payments[args.order_id] ?? { paid: 50000, refunded: 0, credited: 0, remaining: 50000 };
         case "kitchen_get_cutoffs":
-          return {
+          return fixtures.cutoffs ?? {
             timezone: "Europe/Dublin",
             cutoffs: { Tuesday: { day: "Sunday", time: "18:00" } },
           };
@@ -349,5 +349,75 @@ describe("WF-5: approval gates, dual approvals, and approval.decided handling", 
     assert.equal(finalNo.body.status, "handled");
     assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
     assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+  });
+
+  it("BR-18 / AC-7: re-checks Thursday cutoff on approval.decided with stale 18:00 config, shifts to next week, and does not reverse executed changes", async () => {
+    const { baseUrl, calls, store, approvalStatuses } = await setupWorld({
+      cutoffs: {
+        timezone: "Europe/Dublin",
+        cutoffs: {
+          Tuesday: { day: "Sunday", time: "18:00" },
+          Thursday: { day: "Tuesday", time: "18:00" },
+          Saturday: { day: "Thursday", time: "18:00" },
+        },
+      },
+      tickets: {
+        "T-off-thu": { ticket_id: "T-off-thu", customer: "office-acme", order_id: "O-off-thu", text: "Skip our Thursday box please" },
+      },
+      orders: {
+        "O-off-thu": { order_id: "O-off-thu", customer: "office-acme", total: 20000, subscription_id: "sub-off-thu" },
+      },
+      subscriptions: {
+        "sub-off-thu": { subscription_id: "sub-off-thu", customer: "office-acme", delivery_day: "Thursday", allergens: [] },
+      },
+    });
+
+    // Submitted Tue 11:00 Irish time -> initially targets 2026-W52.
+    const init = await postDeliver(baseUrl, {
+      request_id: "req-off-thu-1",
+      kind: "ticket.created",
+      virtual_now: "2026-12-22T11:00:00Z",
+      payload: { ticket_id: "T-off-thu", order_id: "O-off-thu" },
+    });
+    assert.equal(init.body.status, "deferred");
+    assert.equal(store.getPendingIntent("intent:T-off-thu:skip")?.params.week, "2026-W52");
+    assert.equal(calls.filter((c) => c.tool === "subscription_skip").length, 0);
+
+    // Approved Tue 12:00:00 Irish time -> cutoff passed, shifts to 2026-W53 and posts discrepancy notice.
+    calls.length = 0;
+    approvalStatuses["apr-office-orders-1"] = "approved";
+    const approved = await postDeliver(baseUrl, {
+      request_id: "req-off-thu-2",
+      kind: "approval.decided",
+      virtual_now: "2026-12-22T12:00:00Z",
+      payload: { approval_id: "apr-office-orders-1", subject: "O-off-thu", amount: 0, decision: "approved", by: "tomas" },
+    });
+    assert.equal(approved.body.status, "handled");
+    assert.match(approved.body.summary, /FR-11/);
+    assert.match(approved.body.summary, /FR-13/);
+    assert.match(approved.body.summary, /BR-2/);
+    assert.match(approved.body.summary, /BR-3/);
+    assert.match(approved.body.summary, /BR-18/);
+    assert.deepEqual(calls.find((c) => c.tool === "subscription_skip").args, {
+      subscription_id: "sub-off-thu",
+      week: "2026-W53",
+    });
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 1);
+    assert.match(calls.find((c) => c.tool === "helpdesk_reply").args.text, /following week \(2026-W53\)/i);
+    assert.ok(calls.find((c) => c.tool === "helpdesk_reply").args.text.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    assert.equal(store.getPackingEventsForWeek("2026-W53").some((e) => e.subscription_id === "sub-off-thu"), true);
+    assert.equal(store.getPackingEventsForWeek("2026-W52").some((e) => e.subscription_id === "sub-off-thu"), false);
+
+    // Re-delivery after execution must not reverse or re-run the skip.
+    calls.length = 0;
+    const replay = await postDeliver(baseUrl, {
+      request_id: "req-off-thu-3",
+      kind: "approval.decided",
+      virtual_now: "2026-12-22T15:00:00Z",
+      payload: { approval_id: "apr-office-orders-1", subject: "O-off-thu", amount: 0, decision: "approved", by: "tomas" },
+    });
+    assert.deepEqual(replay.body, approved.body);
+    assert.equal(calls.length, 0);
   });
 });

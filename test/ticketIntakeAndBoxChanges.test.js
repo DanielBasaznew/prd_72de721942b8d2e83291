@@ -279,6 +279,164 @@ describe("WF-1 & WF-2: ticket intake, duplicate merging, ownership, cutoffs, all
     assert.equal(w53Events.length, 2);
   });
 
+  it("AC-6: Thursday pre-cutoff (Tue 11:59 Irish time) applies to current week and suppresses discrepancy post when config is 12:00", async () => {
+    const { baseUrl, calls, store } = await setupWorld({
+      cutoffs: {
+        timezone: "Europe/Dublin",
+        cutoffs: {
+          Tuesday: { day: "Sunday", time: "18:00" },
+          Thursday: { day: "Tuesday", time: "12:00" },
+          Saturday: { day: "Thursday", time: "18:00" },
+        },
+      },
+      tickets: {
+        "T-thu-pre": { ticket_id: "T-thu-pre", customer: "cust-p", order_id: "O-thu-pre", text: "Skip my Thursday box please" },
+      },
+      orders: {
+        "O-thu-pre": { order_id: "O-thu-pre", customer: "cust-p", total: 4500, subscription_id: "sub-thu-pre" },
+      },
+      subscriptions: {
+        "sub-thu-pre": { subscription_id: "sub-thu-pre", customer: "cust-p", delivery_day: "Thursday", allergens: [] },
+      },
+    });
+
+    const res = await postDeliver(baseUrl, {
+      request_id: "req-ac6-thu-pre",
+      kind: "ticket.created",
+      virtual_now: "2026-12-22T11:59:00Z",
+      payload: { ticket_id: "T-thu-pre", order_id: "O-thu-pre" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.status, "handled");
+    assert.match(res.body.summary, /FR-11/);
+    assert.match(res.body.summary, /BR-2/);
+    assert.match(res.body.summary, /BR-3/);
+    assert.match(res.body.summary, /BR-15/);
+    assert.match(res.body.summary, /BR-16/);
+    assert.match(res.body.summary, /BR-18/);
+    assert.match(res.body.summary, /NFR-3/);
+    assert.match(res.body.summary, /C-2/);
+    assert.deepEqual(calls.find((c) => c.tool === "subscription_skip").args, {
+      subscription_id: "sub-thu-pre",
+      week: "2026-W52",
+    });
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+    assert.ok(calls.find((c) => c.tool === "helpdesk_reply").args.text.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    assert.equal(
+      store.getPackingEventsForWeek("2026-W52").some((e) => e.subscription_id === "sub-thu-pre" && e.delivery_day === "thursday"),
+      true,
+    );
+  });
+
+  it("AC-7: Thursday exact/post-cutoff (Tue 12:00 and Tue 15:00) overrides stale 18:00 config and posts discrepancy notice", async () => {
+    const { baseUrl, calls, store } = await setupWorld({
+      // Default cutoffs has stale Thursday -> Tuesday 18:00
+      tickets: {
+        "T-thu-1200": { ticket_id: "T-thu-1200", customer: "cust-12", order_id: "O-thu-1200", text: "Skip Thursday please" },
+        "T-thu-1500": { ticket_id: "T-thu-1500", customer: "cust-15", order_id: "O-thu-1500", text: "Could you skip my Thursday box this week?" },
+      },
+      orders: {
+        "O-thu-1200": { order_id: "O-thu-1200", customer: "cust-12", total: 4500, subscription_id: "sub-thu-1200" },
+        "O-thu-1500": { order_id: "O-thu-1500", customer: "cust-15", total: 4500, subscription_id: "sub-thu-1500" },
+      },
+      subscriptions: {
+        "sub-thu-1200": { subscription_id: "sub-thu-1200", customer: "cust-12", delivery_day: "Thursday", allergens: [] },
+        "sub-thu-1500": { subscription_id: "sub-thu-1500", customer: "cust-15", delivery_day: "Thursday", allergens: [] },
+      },
+    });
+
+    // Exact Tue 12:00:00 Irish time -> shifted to 2026-W53
+    const r1200 = await postDeliver(baseUrl, {
+      request_id: "req-ac7-1200",
+      kind: "ticket.created",
+      virtual_now: "2026-12-22T12:00:00Z",
+      payload: { ticket_id: "T-thu-1200", order_id: "O-thu-1200" },
+    });
+    assert.equal(r1200.status, 200);
+    assert.equal(r1200.body.status, "handled");
+    assert.match(r1200.body.summary, /FR-13/);
+    assert.match(r1200.body.summary, /BR-18/);
+    assert.deepEqual(calls.find((c) => c.tool === "subscription_skip").args, {
+      subscription_id: "sub-thu-1200",
+      week: "2026-W53",
+    });
+    const post1200 = calls.find((c) => c.tool === "teamchat_post");
+    assert.ok(post1200);
+    assert.equal(post1200.args.channel, "accounts");
+    assert.match(post1200.args.text, /18:00/);
+    assert.match(post1200.args.text, /12:00/);
+    assert.ok(calls.find((c) => c.tool === "helpdesk_reply").args.text.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+
+    // Post-cutoff Tue 15:00 Irish time -> shifted to 2026-W53
+    calls.length = 0;
+    const r1500 = await postDeliver(baseUrl, {
+      request_id: "req-ac7-1500",
+      kind: "ticket.created",
+      virtual_now: "2026-12-22T15:00:00Z",
+      payload: { ticket_id: "T-thu-1500", order_id: "O-thu-1500" },
+    });
+    assert.equal(r1500.status, 200);
+    assert.equal(r1500.body.status, "handled");
+    assert.match(r1500.body.summary, /FR-13/);
+    assert.deepEqual(calls.find((c) => c.tool === "subscription_skip").args, {
+      subscription_id: "sub-thu-1500",
+      week: "2026-W53",
+    });
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 1);
+    assert.ok(calls.find((c) => c.tool === "helpdesk_reply").args.text.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+
+    const w53 = store.getPackingEventsForWeek("2026-W53");
+    assert.equal(w53.some((e) => e.subscription_id === "sub-thu-1200"), true);
+    assert.equal(w53.some((e) => e.subscription_id === "sub-thu-1500"), true);
+  });
+
+  it("AC-8: exact cutoff boundaries for Tuesday (Sun 18:00:00) and Saturday (Thu 18:00:00) shift to following week", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-tue-exact": { ticket_id: "T-tue-exact", customer: "cust-te", order_id: "O-tue-exact", text: "Skip Tuesday box" },
+        "T-sat-exact": { ticket_id: "T-sat-exact", customer: "cust-se", order_id: "O-sat-exact", text: "Skip my Saturday delivery" },
+      },
+      orders: {
+        "O-tue-exact": { order_id: "O-tue-exact", customer: "cust-te", total: 4500, subscription_id: "sub-te" },
+        "O-sat-exact": { order_id: "O-sat-exact", customer: "cust-se", total: 4500, subscription_id: "sub-se" },
+      },
+      subscriptions: {
+        "sub-te": { subscription_id: "sub-te", customer: "cust-te", delivery_day: "Tuesday", allergens: [] },
+        "sub-se": { subscription_id: "sub-se", customer: "cust-se", delivery_day: "Saturday", allergens: [] },
+      },
+    });
+
+    const rTue = await postDeliver(baseUrl, {
+      request_id: "req-ac8-tue",
+      kind: "ticket.created",
+      virtual_now: "2026-12-20T18:00:00Z",
+      payload: { ticket_id: "T-tue-exact", order_id: "O-tue-exact" },
+    });
+    assert.equal(rTue.status, 200);
+    assert.deepEqual(calls.find((c) => c.tool === "subscription_skip").args, {
+      subscription_id: "sub-te",
+      week: "2026-W53",
+    });
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+
+    calls.length = 0;
+    const rSat = await postDeliver(baseUrl, {
+      request_id: "req-ac8-sat",
+      kind: "ticket.created",
+      virtual_now: "2026-12-24T18:00:00Z",
+      payload: { ticket_id: "T-sat-exact", order_id: "O-sat-exact" },
+    });
+    assert.equal(rSat.status, 200);
+    assert.deepEqual(calls.find((c) => c.tool === "subscription_skip").args, {
+      subscription_id: "sub-se",
+      week: "2026-W53",
+    });
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+  });
+
   it("AC-9: refuses unsafe allergen meal swap without calling subscription_swap and allows safe swap", async () => {
     const { baseUrl, calls, store } = await setupWorld({
       tickets: {

@@ -9,6 +9,7 @@ import {
   addWeeksToIsoWeek,
   evaluateCutoff,
   normalizeDayName,
+  parseTimeToSeconds,
   toZonedParts,
 } from "../clock.js";
 import { DEFAULT_TIME_ZONE } from "../config.js";
@@ -21,11 +22,65 @@ const ACTION_PACKING_MAP = {
   meal_swap: "swap",
 };
 
-const FALLBACK_CUTOFFS = {
+export const EFFECTIVE_CUTOFFS = {
   tuesday: { day: "sunday", time: "18:00" },
-  thursday: { day: "tuesday", time: "18:00" },
+  thursday: { day: "tuesday", time: "12:00" },
   saturday: { day: "thursday", time: "18:00" },
 };
+
+function cutoffsEqual(a, b) {
+  if (!a || !b) return false;
+  return (
+    normalizeDayName(a.day) === normalizeDayName(b.day) &&
+    parseTimeToSeconds(a.time) === parseTimeToSeconds(b.time)
+  );
+}
+
+function formatDay(day) {
+  return day ? `${day[0].toUpperCase()}${day.slice(1)}` : "upcoming";
+}
+
+/**
+ * Resolves the effective packing cutoff for a delivery day in Irish time (BR-2, FR-11, BR-18).
+ * Thursday is always enforced at Tuesday 12:00 even if kitchen_get_cutoffs lags at Tuesday 18:00.
+ */
+export function resolveEffectiveCutoff(cutoffs, deliveryDay) {
+  const day = normalizeDayName(deliveryDay);
+  if (!day) return { rule: null, discrepancy: null };
+  if (day === "thursday") {
+    const effective = EFFECTIVE_CUTOFFS.thursday;
+    const reported = cutoffs?.thursday ?? null;
+    const discrepancy =
+      reported && !cutoffsEqual(reported, effective)
+        ? { deliveryDay: day, reported, effective }
+        : null;
+    return { rule: effective, discrepancy };
+  }
+  return { rule: cutoffs?.[day] ?? EFFECTIVE_CUTOFFS[day] ?? null, discrepancy: null };
+}
+
+export async function postCutoffDiscrepancy({
+  world,
+  discrepancy,
+  ticketId,
+  orderId,
+  virtualNow,
+}) {
+  if (!discrepancy) return false;
+  const reported = `${formatDay(discrepancy.reported.day)} ${discrepancy.reported.time}`;
+  const effective = `${formatDay(discrepancy.effective.day)} ${discrepancy.effective.time}`;
+  const contextRef = orderId ? `ticket ${ticketId}, order ${orderId}` : `ticket ${ticketId}`;
+  await world.call(
+    "teamchat_post",
+    {
+      channel: "accounts",
+      text: `Cutoff config discrepancy on ${contextRef}: kitchen_get_cutoffs returned ${reported} for Thursday boxes, but the effective cutoff is ${effective} Irish time. Applied ${effective}.`,
+    },
+    ["cutoff_discrepancy", ticketId],
+    { createdAt: virtualNow },
+  );
+  return true;
+}
 
 function parseDayTimeString(value) {
   const match = /^\s*([a-z]+)\s+(\d{1,2}:\d{2}(?::\d{2})?)\s*$/i.exec(String(value ?? ""));
@@ -44,8 +99,8 @@ export function parseCutoffsResponse(raw) {
     for (const entry of source) {
       if (!entry || typeof entry !== "object") continue;
       const dDay = normalizeDayName(entry.delivery_day ?? entry.deliveryDay ?? entry.day);
-      const cDay = normalizeDayName(entry.cutoff_day ?? entry.cutoffDay ?? entry.closes_day);
-      const cTime = String(entry.cutoff_time ?? entry.cutoffTime ?? entry.closes_time ?? entry.time ?? "").trim();
+      const cDay = normalizeDayName(entry.cutoff_day ?? entry.cutoffDay ?? entry.closes_day ?? entry.local_day);
+      const cTime = String(entry.cutoff_time ?? entry.cutoffTime ?? entry.closes_time ?? entry.local_time ?? entry.time ?? "").trim();
       if (dDay && cDay && cTime) map[dDay] = { day: cDay, time: cTime };
     }
   } else if (source && typeof source === "object") {
@@ -56,8 +111,8 @@ export function parseCutoffsResponse(raw) {
         const parsed = parseDayTimeString(val);
         if (parsed) map[dDay] = parsed;
       } else if (val && typeof val === "object") {
-        const cDay = normalizeDayName(val.cutoff_day ?? val.cutoffDay ?? val.day ?? val.closes_day);
-        const cTime = String(val.cutoff_time ?? val.cutoffTime ?? val.time ?? val.closes_time ?? "").trim();
+        const cDay = normalizeDayName(val.cutoff_day ?? val.cutoffDay ?? val.day ?? val.closes_day ?? val.local_day);
+        const cTime = String(val.cutoff_time ?? val.cutoffTime ?? val.time ?? val.closes_time ?? val.local_time ?? "").trim();
         if (cDay && cTime) map[dDay] = { day: cDay, time: cTime };
       }
     }
@@ -80,10 +135,6 @@ function resolveDeliveryDay({ subscription, order, ticket, timeZone }) {
     }
   }
   return extractDeliveryDay(ticket?.text ?? "");
-}
-
-function formatDay(day) {
-  return day ? `${day[0].toUpperCase()}${day.slice(1)}` : "upcoming";
 }
 
 function buildActionPlan({ intent, subscription, order, ticket, targetWeek }) {
@@ -127,7 +178,14 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
   const rawCutoffs = await world.call("kitchen_get_cutoffs", {});
   const { timeZone, cutoffs } = parseCutoffsResponse(rawCutoffs);
   const deliveryDay = resolveDeliveryDay({ subscription, order, ticket, timeZone });
-  const cutoffRule = deliveryDay ? (cutoffs[deliveryDay] ?? FALLBACK_CUTOFFS[deliveryDay] ?? null) : null;
+  const { rule: cutoffRule, discrepancy } = resolveEffectiveCutoff(cutoffs, deliveryDay);
+  const postedDiscrepancy = await postCutoffDiscrepancy({
+    world,
+    discrepancy,
+    ticketId,
+    orderId,
+    virtualNow,
+  });
 
   let cutoffResult = null;
   if (deliveryDay && cutoffRule) {
@@ -148,7 +206,9 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
     });
   }
   const targetWeek = cutoffResult.targetWeek;
-  const appliedRules = ["FR-4", "FR-11", "FR-15", "BR-2", "BR-3", "BR-14", "BR-15", "CON-2", "NFR-3", "WF-2"];
+  const appliedRules = ["FR-4", "FR-10", "FR-11", "FR-15", "BR-2", "BR-3", "BR-15", "BR-16", "NFR-3", "C-2", "WF-2"];
+  if (deliveryDay === "thursday") appliedRules.push("BR-18");
+  if (postedDiscrepancy) appliedRules.push("FR-13");
 
   let plan = null;
   if (intent === "meal_swap") {
@@ -254,7 +314,7 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
     });
     const response = {
       status: "deferred",
-      summary: `Deferred ${plan.actionType} on office ticket ${ticketId} pending #office-orders approval (${approvalId}); target week ${plan.effectiveWeek} (${[...appliedRules, "FR-7", "BR-8", "BR-16"].join(", ")}).`,
+      summary: `Deferred ${plan.actionType} on office ticket ${ticketId} pending #office-orders approval (${approvalId}); target week ${plan.effectiveWeek}${postedDiscrepancy ? "; posted cutoff discrepancy notice" : ""} (${[...appliedRules, "FR-7", "BR-8"].join(", ")}).`,
     };
     store.saveTicket({ ticketId, orderId: orderId || null, customerId, status: "pending_approval", handled: true, intent, response, updatedAt: virtualNow });
     return response;
@@ -299,7 +359,7 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
 
   const response = {
     status: "handled",
-    summary: `Executed ${plan.tool} for ticket ${ticketId}; effective week ${plan.effectiveWeek}, beforeCutoff=${cutoffResult.beforeCutoff} (${appliedRules.join(", ")}).`,
+    summary: `Executed ${plan.tool} for ticket ${ticketId}; effective week ${plan.effectiveWeek}, beforeCutoff=${cutoffResult.beforeCutoff}${postedDiscrepancy ? "; posted cutoff discrepancy notice" : ""} (${appliedRules.join(", ")}).`,
   };
   store.saveTicket({ ticketId, orderId: orderId || null, customerId, status: "solved", handled: true, intent, response, updatedAt: virtualNow });
   return response;

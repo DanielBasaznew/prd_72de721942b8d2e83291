@@ -65,15 +65,64 @@ describe("Clock utility (virtual_now, Europe/Dublin, ISO weeks, cutoffs)", () =>
     assert.equal(istAtCutoff.beforeCutoff, false);
     assert.equal(istAtCutoff.targetWeek, "2026-W29");
 
-    // Tuesday 18:01 for Thursday box -> following week
-    const afterThu = evaluateCutoff({
-      virtualNow: "2026-12-22T18:01:00Z",
+    // Thursday box (2026-W52): Tuesday 11:59 Irish time -> current week (2026-W52)
+    const beforeThu = evaluateCutoff({
+      virtualNow: "2026-12-22T11:59:00Z",
       deliveryDay: "Thursday",
       cutoffDay: "Tuesday",
-      cutoffTime: "18:00",
+      cutoffTime: "12:00",
+    });
+    assert.equal(beforeThu.beforeCutoff, true);
+    assert.equal(beforeThu.targetWeek, "2026-W52");
+
+    // Thursday box (2026-W52): Tuesday 12:00:00 exact -> following week (2026-W53)
+    const atThu = evaluateCutoff({
+      virtualNow: "2026-12-22T12:00:00Z",
+      deliveryDay: "Thursday",
+      cutoffDay: "Tuesday",
+      cutoffTime: "12:00",
+    });
+    assert.equal(atThu.beforeCutoff, false);
+    assert.equal(atThu.targetWeek, "2026-W53");
+
+    // Thursday box (2026-W52): Tuesday 15:00 -> following week (2026-W53)
+    const afterThu = evaluateCutoff({
+      virtualNow: "2026-12-22T15:00:00Z",
+      deliveryDay: "Thursday",
+      cutoffDay: "Tuesday",
+      cutoffTime: "12:00",
     });
     assert.equal(afterThu.beforeCutoff, false);
     assert.equal(afterThu.targetWeek, "2026-W53");
+
+    // Summer IST: Tuesday 10:59Z is 11:59 Irish time (open), 11:00Z is 12:00 (closed)
+    const istBeforeThu = evaluateCutoff({
+      virtualNow: "2026-07-07T10:59:00Z",
+      deliveryDay: "Thursday",
+      cutoffDay: "Tuesday",
+      cutoffTime: "12:00",
+    });
+    assert.equal(istBeforeThu.beforeCutoff, true);
+    assert.equal(istBeforeThu.targetWeek, "2026-W28");
+
+    const istAtThu = evaluateCutoff({
+      virtualNow: "2026-07-07T11:00:00Z",
+      deliveryDay: "Thursday",
+      cutoffDay: "Tuesday",
+      cutoffTime: "12:00",
+    });
+    assert.equal(istAtThu.beforeCutoff, false);
+    assert.equal(istAtThu.targetWeek, "2026-W29");
+
+    // Thursday 18:00:00 exact for Saturday box -> following week
+    const atSat = evaluateCutoff({
+      virtualNow: "2026-12-24T18:00:00Z",
+      deliveryDay: "Saturday",
+      cutoffDay: "Thursday",
+      cutoffTime: "18:00",
+    });
+    assert.equal(atSat.beforeCutoff, false);
+    assert.equal(atSat.targetWeek, "2026-W53");
 
     // Thursday 18:01 for Saturday box -> following week
     const afterSat = evaluateCutoff({

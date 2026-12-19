@@ -1,7 +1,21 @@
+import { evaluateCutoff, normalizeDayName, toZonedParts } from "../clock.js";
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
 import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
 import { formatEur } from "../paymentRules.js";
 import { deriveIdempotencyKey } from "../worldClient.js";
+import {
+  parseCutoffsResponse,
+  postCutoffDiscrepancy,
+  resolveEffectiveCutoff,
+} from "./boxChanges.js";
+
+const BOX_CHANGE_TOOLS = new Set([
+  "orders_update_address",
+  "subscription_skip",
+  "subscription_pause",
+  "subscription_cancel",
+  "subscription_swap",
+]);
 
 const TOOL_ARG_KEYS = {
   payments_refund: ["order_id", "amount", "reason"],
@@ -33,7 +47,15 @@ function approvalGateRules(intent) {
   return rules;
 }
 
-function completionMessage(tool, toolArgs) {
+function formatDayLabel(day) {
+  return day ? `${day[0].toUpperCase()}${day.slice(1)}` : "upcoming";
+}
+
+function completionMessage(tool, toolArgs, { deliveryDay = null, effectiveWeek = null, cutoffShifted = false } = {}) {
+  const shiftNote =
+    cutoffShifted && effectiveWeek
+      ? ` Because our packing cutoff for ${formatDayLabel(deliveryDay)} boxes has passed, this applies to the following week (${effectiveWeek}).`
+      : "";
   if (tool === "payments_refund") {
     return `Hi there,\n\nGood news — your request has been approved and we've issued a refund of ${formatEur(toolArgs.amount)} back to the card you paid with.`;
   }
@@ -41,21 +63,46 @@ function completionMessage(tool, toolArgs) {
     return `Hi there,\n\nGood news — your request has been approved and we've added ${formatEur(toolArgs.amount)} in store credit to your order (spoiled items are refunded as store credit rather than cash).`;
   }
   if (tool === "subscription_skip") {
-    return `Hi there,\n\nGood news — your skip for week ${toolArgs.week} has been approved and confirmed.`;
+    return `Hi there,\n\nGood news — your skip for week ${toolArgs.week} has been approved and confirmed.${shiftNote}`;
   }
   if (tool === "subscription_pause") {
-    return `Hi there,\n\nGood news — your subscription pause until ${toolArgs.until_week} has been approved and confirmed.`;
+    return `Hi there,\n\nGood news — your subscription pause until ${toolArgs.until_week} has been approved and confirmed.${shiftNote}`;
   }
   if (tool === "subscription_cancel") {
-    return "Hi there,\n\nGood news — your subscription cancellation has been approved and completed.";
+    return `Hi there,\n\nGood news — your subscription cancellation has been approved and completed.${shiftNote}`;
   }
   if (tool === "subscription_swap") {
-    return `Hi there,\n\nGood news — your meal swap to ${toolArgs.meal} has been approved and confirmed.`;
+    return `Hi there,\n\nGood news — your meal swap to ${toolArgs.meal} has been approved and confirmed.${shiftNote}`;
   }
   if (tool === "orders_update_address") {
-    return "Hi there,\n\nGood news — your delivery address update has been approved and confirmed.";
+    return `Hi there,\n\nGood news — your delivery address update has been approved and confirmed.${shiftNote}`;
   }
   return "Hi there,\n\nGood news — your request has been approved and completed.";
+}
+
+async function resolveApprovalDeliveryDay({ world, intent, toolArgs, timeZone }) {
+  const stored = normalizeDayName(intent.params?.delivery_day);
+  if (stored) return stored;
+  if (toolArgs.subscription_id) {
+    const rawSub = await world.call("orders_get_subscription", { subscription_id: toolArgs.subscription_id });
+    const sub = normalizeToolRecord(rawSub, "subscription");
+    const subDay = normalizeDayName(sub?.delivery_day ?? sub?.deliveryDay ?? sub?.day);
+    if (subDay) return subDay;
+  }
+  const orderId = toolArgs.order_id ?? intent.order_id;
+  if (orderId) {
+    const rawOrder = await world.call("orders_get", { order_id: orderId });
+    const order = normalizeToolRecord(rawOrder, "order");
+    const orderDay = normalizeDayName(order?.delivery_day ?? order?.deliveryDay);
+    if (orderDay) return orderDay;
+    if (order?.delivered_at) {
+      const parsed = Date.parse(String(order.delivered_at));
+      if (Number.isFinite(parsed)) {
+        return normalizeDayName(toZonedParts(parsed, order.tz ?? timeZone).weekday);
+      }
+    }
+  }
+  return null;
 }
 
 export async function handleApprovalDecided({ envelope, store, world, config }) {
@@ -249,10 +296,59 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     }
   }
 
-  const facts = Array.isArray(intent.facts) && intent.facts.length > 0
+  let cutoffDeliveryDay = normalizeDayName(intent.params?.delivery_day);
+  let effectiveWeek = intent.params?.iso_week ?? toolArgs.week ?? toolArgs.until_week ?? null;
+  let cutoffShifted = false;
+  let cutoffRechecked = false;
+  let postedDiscrepancy = false;
+
+  // Re-check effective packing cutoff for box/subscription changes on resumption (FR-11, BR-2, BR-3, BR-18).
+  if (BOX_CHANGE_TOOLS.has(tool)) {
+    const rawCutoffs = await world.call("kitchen_get_cutoffs", {});
+    const { timeZone, cutoffs } = parseCutoffsResponse(rawCutoffs);
+    cutoffDeliveryDay = await resolveApprovalDeliveryDay({ world, intent, toolArgs, timeZone });
+    const { rule: cutoffRule, discrepancy } = resolveEffectiveCutoff(cutoffs, cutoffDeliveryDay);
+    postedDiscrepancy = await postCutoffDiscrepancy({
+      world,
+      discrepancy,
+      ticketId: intent.ticket_id,
+      orderId: intent.order_id,
+      virtualNow,
+    });
+    if (cutoffDeliveryDay && cutoffRule) {
+      cutoffRechecked = true;
+      const cutoffResult = evaluateCutoff({
+        virtualNow,
+        deliveryDay: cutoffDeliveryDay,
+        cutoffDay: cutoffRule.day,
+        cutoffTime: cutoffRule.time,
+        timeZone,
+      });
+      const targetWeek = cutoffResult.targetWeek;
+      if (tool === "subscription_skip" && toolArgs.week && targetWeek > toolArgs.week) {
+        toolArgs.week = targetWeek;
+        effectiveWeek = targetWeek;
+        cutoffShifted = true;
+      } else if (tool === "subscription_pause" && toolArgs.until_week && targetWeek > toolArgs.until_week) {
+        toolArgs.until_week = targetWeek;
+        effectiveWeek = targetWeek;
+        cutoffShifted = true;
+      } else if (effectiveWeek && targetWeek > effectiveWeek) {
+        effectiveWeek = targetWeek;
+        cutoffShifted = true;
+      } else if (!effectiveWeek) {
+        effectiveWeek = targetWeek;
+      }
+    }
+  }
+
+  let facts = Array.isArray(intent.facts) && intent.facts.length > 0
     ? intent.facts
     : [tool, intent.ticket_id, intent.order_id ?? toolArgs.subscription_id ?? intent.intent_id];
-  const idempotencyKey = intent.idempotency_key || deriveIdempotencyKey(tool, facts);
+  if (cutoffShifted && effectiveWeek) {
+    facts = [tool, intent.ticket_id, toolArgs.subscription_id ?? toolArgs.order_id ?? intent.intent_id, effectiveWeek];
+  }
+  const idempotencyKey = (!cutoffShifted && intent.idempotency_key) || deriveIdempotencyKey(tool, facts);
   const actionResult = await world.call(tool, toolArgs, facts, { createdAt: virtualNow });
 
   if (tool === "payments_refund") {
@@ -272,12 +368,12 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   }
 
   const packingAction = intent.params?.packing_action;
-  if (packingAction && toolArgs.subscription_id && intent.params?.iso_week) {
+  if (packingAction && toolArgs.subscription_id && effectiveWeek) {
     store.recordPackingEvent({
       subscriptionId: toolArgs.subscription_id,
       action: packingAction,
-      isoWeek: intent.params.iso_week,
-      deliveryDay: intent.params.delivery_day ?? "unknown",
+      isoWeek: effectiveWeek,
+      deliveryDay: cutoffDeliveryDay ?? intent.params.delivery_day ?? "unknown",
       ticketId: intent.ticket_id,
       orderId: intent.order_id || null,
       createdAt: virtualNow,
@@ -291,7 +387,11 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     secretValues,
     createdAt: virtualNow,
     facts: ["reply", intent.ticket_id, "approval_executed", intent.intent_id],
-    text: completionMessage(tool, toolArgs),
+    text: completionMessage(tool, toolArgs, {
+      deliveryDay: cutoffDeliveryDay,
+      effectiveWeek,
+      cutoffShifted,
+    }),
   });
   await setTicketStatus({
     world,
@@ -312,10 +412,17 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   const rules = ["FR-7", "FR-10", "FR-15", ...gateRules, "BR-14", "BR-15", "BR-16", "CON-4", "WF-5"];
   if (tool === "payments_refund") rules.push("FR-5", "BR-5");
   if (tool === "payments_issue_credit") rules.push("FR-6", "BR-6");
-  if (tool === "orders_update_address" || tool.startsWith("subscription_")) rules.push("FR-4");
+  if (BOX_CHANGE_TOOLS.has(tool)) {
+    rules.push("FR-4");
+    if (cutoffRechecked) rules.push("FR-11", "BR-2", "BR-3", "NFR-3", "C-2");
+    if (cutoffDeliveryDay === "thursday") rules.push("BR-18");
+    if (postedDiscrepancy) rules.push("FR-13");
+  }
+  const shiftSummary = cutoffShifted ? `; shifted to ${effectiveWeek} after cutoff` : "";
+  const discrepancySummary = postedDiscrepancy ? "; posted cutoff discrepancy notice" : "";
   const response = {
     status: "handled",
-    summary: `All required approvals complete for intent ${intent.intent_id}; executed ${tool} once and solved ticket ${intent.ticket_id} (${rules.join(", ")}).`,
+    summary: `All required approvals complete for intent ${intent.intent_id}; executed ${tool} once${shiftSummary}${discrepancySummary} and solved ticket ${intent.ticket_id} (${rules.join(", ")}).`,
   };
   store.saveApproval({ approvalId, status: "approved", decision: "approved", decidedBy, response, updatedAt: virtualNow });
   store.saveTicket({ ticketId: intent.ticket_id, orderId: intent.order_id, customerId: intent.customer_id, status: "solved", handled: true, response, updatedAt: virtualNow });
