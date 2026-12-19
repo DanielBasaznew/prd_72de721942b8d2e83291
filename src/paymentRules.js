@@ -207,3 +207,38 @@ export function requiredApprovalChannels({ customerId, amount }) {
   }
   return channels;
 }
+
+const EUR_AMOUNT_RE =
+  /(?:€|\beur\s*)\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\b|\b(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:euros?|eur)\b/gi;
+const MINOR_AMOUNT_RE = /\b(\d{1,9})\s*(?:cents?|pence|minor\s+units?)\b/gi;
+const REFUND_KEYWORD_RE = /\brefund(?:s|ed|ing)?\b/i;
+
+function parseEurMatch(match) {
+  const eurosRaw = (match[1] ?? match[3] ?? "").replace(/,/g, "");
+  const centsRaw = match[2] ?? match[4] ?? "";
+  if (!/^\d+$/.test(eurosRaw)) return null;
+  const euros = Number(eurosRaw);
+  const cents = centsRaw === "" ? 0 : Number(centsRaw.padEnd(2, "0"));
+  const total = euros * 100 + cents;
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+/**
+ * Extracts a single unambiguous refund amount (EUR minor units) from ticket text
+ * when a refund keyword is present. Used only for routing to approval gates (never auto-payout).
+ */
+export function extractRefundAmountFromText(text) {
+  const raw = String(text ?? "");
+  if (!REFUND_KEYWORD_RE.test(raw)) return null;
+  const values = [];
+  for (const match of raw.matchAll(EUR_AMOUNT_RE)) {
+    const val = parseEurMatch(match);
+    if (val !== null) values.push(val);
+  }
+  for (const match of raw.matchAll(MINOR_AMOUNT_RE)) {
+    const val = parseMinorUnits(match[1]);
+    if (val !== null && val > 0) values.push(val);
+  }
+  const unique = [...new Set(values)];
+  return unique.length === 1 ? unique[0] : null;
+}

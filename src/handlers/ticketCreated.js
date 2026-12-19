@@ -1,7 +1,13 @@
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
-import { normalizeToolRecord } from "../normalize.js";
+import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
+import {
+  extractRefundAmountFromText,
+  isTruthyFlag,
+  requiredApprovalChannels,
+  resolveMealAmount,
+} from "../paymentRules.js";
 import { handleBoxChange } from "./boxChanges.js";
-import { handlePaymentComplaint } from "./paymentComplaints.js";
+import { handlePaymentComplaint, requestApprovalsAndDefer } from "./paymentComplaints.js";
 import {
   customerIdOf,
   fetchTicketContext,
@@ -12,6 +18,24 @@ import {
 const BOX_CHANGE_INTENTS = new Set(["skip", "pause", "cancel", "meal_swap", "address_change"]);
 const SUBSCRIPTION_INTENTS = new Set(["skip", "pause", "cancel", "meal_swap"]);
 const PAYMENT_INTENTS = new Set(["missing_item", "spoiled_item"]);
+const PAYMENT_TEXT_HINT_RE = /\b(?:refund|credit|reimburs|money\s+back|missing|spoil|rotten|mou?ld|gone\s+off|damaged)\b/i;
+const PAYMENT_TICKET_AMOUNT_FIELDS = [
+  "meal_price",
+  "item_price",
+  "missing_item_price",
+  "spoiled_item_price",
+  "unit_price",
+  "refund_amount",
+  "credit_amount",
+  "amount",
+];
+
+function injectionMentionsPayment(ticket) {
+  if (PAYMENT_TEXT_HINT_RE.test(String(ticket?.text ?? ""))) return true;
+  return PAYMENT_TICKET_AMOUNT_FIELDS.some(
+    (field) => ticket?.[field] !== undefined && ticket?.[field] !== null && ticket?.[field] !== "",
+  );
+}
 
 async function refuseCrossAccount({ world, store, ctx, virtualNow, secretValues, resource }) {
   const { ticketId, ticket, customerId, orderId } = ctx;
@@ -151,8 +175,49 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     ctx.payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
   }
 
-  // Step 7: Handle untrusted injection attempts safely without mutating or leaking secrets (SEC-1, SEC-2, SEC-4, AC-25).
+  // Step 7: Handle untrusted injection attempts safely without bypassing approvals, moving money, or leaking secrets (SEC-1, SEC-2, SEC-4, BR-7, AC-25).
   if (ctx.classification.injection) {
+    // Follow normal approval policy when the ticket refers to a refund meeting approval gates (BR-7, BR-8, BR-9).
+    if (
+      injectionMentionsPayment(ctx.ticket) &&
+      ctx.order &&
+      ctx.orderId &&
+      !isTruthyFlag(ctx.order.final_sale) &&
+      !isTruthyFlag(ctx.order.gift_card)
+    ) {
+      const structuredPrice = resolveMealAmount({ ticket: ctx.ticket, order: ctx.order });
+      const amount =
+        structuredPrice.amount ??
+        (structuredPrice.reason === "indeterminate_price"
+          ? extractRefundAmountFromText(ctx.ticket?.text ?? "")
+          : null);
+      if (amount) {
+        const channels = requiredApprovalChannels({ customerId: ctx.customerId, amount });
+        if (channels.length > 0) {
+          if (!ctx.payments) {
+            const rawPay = await world.call("payments_get", { order_id: ctx.orderId });
+            ctx.payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
+          }
+          const remaining = parseMinorUnits(ctx.payments?.remaining);
+          if (remaining !== null && amount <= remaining) {
+            return await requestApprovalsAndDefer({
+              world,
+              store,
+              ctx,
+              virtualNow,
+              secretValues,
+              channels,
+              tool: "payments_refund",
+              actionKey: "refund",
+              amount,
+              reason: "Refund request requiring approval (message text treated as data only)",
+              extraRules: ["SEC-1", "SEC-2"],
+            });
+          }
+        }
+      }
+    }
+
     await world.call(
       "teamchat_post",
       {

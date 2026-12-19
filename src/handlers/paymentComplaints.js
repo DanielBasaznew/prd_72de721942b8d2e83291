@@ -64,7 +64,7 @@ async function escalatePending({ world, store, ctx, virtualNow, secretValues, ch
   return response;
 }
 
-async function requestApprovalsAndDefer({
+export async function requestApprovalsAndDefer({
   world,
   store,
   ctx,
@@ -75,6 +75,7 @@ async function requestApprovalsAndDefer({
   actionKey,
   amount,
   reason,
+  extraRules = [],
 }) {
   const { ticketId, ticket, customerId, orderId, classification } = ctx;
   const isCredit = tool === "payments_issue_credit";
@@ -159,6 +160,7 @@ async function requestApprovalsAndDefer({
     "CON-2",
     "CON-4",
     "SEC-4",
+    ...extraRules,
     wf,
   ];
   const approvalList = requiredApprovals.map((a) => `${a.channel}:${a.approval_id}`).join(", ");
