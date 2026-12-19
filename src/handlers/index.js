@@ -1,4 +1,5 @@
 import { handleRefundSettled } from "./refundSettled.js";
+import { handleTicketCreated } from "./ticketCreated.js";
 
 function checkBusinessDuplicate({ kind, payload, store }) {
   if (!payload || typeof payload !== "object") return null;
@@ -40,7 +41,7 @@ function unimplementedHandler({ envelope }) {
 
 export function createHandlers(overrides = {}) {
   return {
-    "ticket.created": unimplementedHandler,
+    "ticket.created": handleTicketCreated,
     "approval.decided": unimplementedHandler,
     "refund.settled": handleRefundSettled,
     "schedule.packing_report": unimplementedHandler,
