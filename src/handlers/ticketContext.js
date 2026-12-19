@@ -85,39 +85,42 @@ export async function findCanonicalDuplicate({
   relatedIds,
 }) {
   const candidates = [];
+  const seenCandidates = new Set();
   for (const candId of relatedIds) {
     if (!candId || candId === ticketId) continue;
     const raw = await world.call("helpdesk_get_ticket", { ticket_id: candId });
     const cand = normalizeToolRecord(raw, "ticket");
     if (!cand || typeof cand !== "object") continue;
 
+    let target = cand;
     // If a candidate was already merged into an earlier root ticket, point to that root ticket.
     if (isMergedTicket(cand)) {
       const rootId = String(cand.merged_into ?? "").trim();
-      if (rootId && rootId !== ticketId) {
-        const rootRaw = await world.call("helpdesk_get_ticket", { ticket_id: rootId });
-        const root = normalizeToolRecord(rootRaw, "ticket");
-        if (root && !isMergedTicket(root)) {
-          candidates.push(root);
-        }
-      }
-      continue;
+      if (!rootId || rootId === ticketId) continue;
+      const rootRaw = await world.call("helpdesk_get_ticket", { ticket_id: rootId });
+      const root = normalizeToolRecord(rootRaw, "ticket");
+      if (!root || typeof root !== "object" || isMergedTicket(root)) continue;
+      target = root;
     }
 
-    const candCustomer = customerIdOf(cand);
-    const candOrder = orderIdOf(cand);
-    const candSub = subscriptionIdOf(cand);
-    if (customerId && candCustomer && candCustomer !== customerId) continue;
+    const targetId = ticketIdOf(target);
+    if (!targetId || targetId === ticketId || seenCandidates.has(targetId)) continue;
+
+    const targetCustomer = customerIdOf(target);
+    const targetOrder = orderIdOf(target);
+    const targetSub = subscriptionIdOf(target);
+    if (customerId && targetCustomer && targetCustomer !== customerId) continue;
 
     const sameTarget =
-      (orderId && candOrder && candOrder === orderId) ||
-      (!orderId && subscriptionId && candSub && candSub === subscriptionId);
+      (orderId && targetOrder && targetOrder === orderId) ||
+      (!orderId && subscriptionId && targetSub && targetSub === subscriptionId);
     if (!sameTarget) continue;
 
-    const candClassified = classifyTicketText(cand.text ?? "");
-    if (!issuesMatch(candClassified.intent, intent, cand.text, ticket.text)) continue;
+    const targetClassified = classifyTicketText(target.text ?? "");
+    if (!issuesMatch(targetClassified.intent, intent, target.text, ticket.text)) continue;
 
-    candidates.push(cand);
+    seenCandidates.add(targetId);
+    candidates.push(target);
   }
 
   if (candidates.length === 0) return null;

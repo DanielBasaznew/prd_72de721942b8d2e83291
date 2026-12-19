@@ -145,7 +145,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   if (!approval || !approval.intent_id) {
     return {
       status: "rejected",
-      summary: `Unknown approval_id '${approvalId}'; no action executed (FR-7, BR-16, WF-5).`,
+      summary: `Unknown approval_id '${approvalId}'; no action executed (FR-7, BR-17, WF-5).`,
     };
   }
 
@@ -153,7 +153,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   if (!intent) {
     return {
       status: "rejected",
-      summary: `No pending intent found for approval '${approvalId}'; no action executed (FR-7, BR-16, WF-5).`,
+      summary: `No pending intent found for approval '${approvalId}'; no action executed (FR-7, BR-17, WF-5).`,
     };
   }
 
@@ -167,7 +167,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   } else if (reconciled === "pending" && payloadDecision === "approved") {
     const response = {
       status: "deferred",
-      summary: `Approval ${approvalId} still reports pending in teamchat_get_approval; no action executed (FR-7, BR-16, CON-4, WF-5).`,
+      summary: `Approval ${approvalId} still reports pending in teamchat_get_approval; no action executed (FR-7, BR-17, C-4, WF-5).`,
     };
     return response;
   }
@@ -176,7 +176,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   if (intent.status === "executed" || intent.status === "declined") {
     const response = {
       status: "handled",
-      summary: `Intent ${intent.intent_id} was already ${intent.status}; recorded approval ${approvalId} (${effectiveDecision}) with no repeated action (FR-7, NFR-1, BR-16, WF-5).`,
+      summary: `Intent ${intent.intent_id} was already ${intent.status}; recorded approval ${approvalId} (${effectiveDecision}) with no repeated action (FR-7, NFR-1, BR-17, WF-5).`,
     };
     store.saveApproval({
       approvalId,

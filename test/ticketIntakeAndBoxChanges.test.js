@@ -533,7 +533,194 @@ describe("WF-1 & WF-2: ticket intake, duplicate merging, ownership, cutoffs, all
     assert.equal(calls.filter((c) => c.tool === "subscription_cancel").length, 0);
   });
 
-  it("AC-18 / BR-8: defers office- customer box change with #office-orders approval (amount=0) and no mutation", async () => {
+  it("AC-5 / BR-1: resolves merged-ticket chain to matching root only and ignores unrelated root", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-1": { ticket_id: "T-1", customer: "cust-1", order_id: "O-1", text: "Skip my Tuesday box", created_at: "2026-12-20T15:00:00Z" },
+        "T-2": { ticket_id: "T-2", customer: "cust-1", order_id: "O-1", text: "Skip please", merged_into: "T-1", created_at: "2026-12-20T15:30:00Z" },
+        "T-3": { ticket_id: "T-3", customer: "cust-1", order_id: "O-1", text: "Please skip this week's box", created_at: "2026-12-20T16:00:00Z" },
+        "T-old-root": { ticket_id: "T-old-root", customer: "cust-1", order_id: "O-OTHER", text: "Missing soup", created_at: "2026-12-10T10:00:00Z" },
+        "T-old-dup": { ticket_id: "T-old-dup", customer: "cust-1", order_id: "O-OTHER", text: "Soup left out", merged_into: "T-old-root", created_at: "2026-12-10T10:30:00Z" },
+      },
+      orders: {
+        "O-1": { order_id: "O-1", customer: "cust-1", total: 4500, subscription_id: "sub-1" },
+        "O-OTHER": { order_id: "O-OTHER", customer: "cust-1", total: 4500, subscription_id: "sub-1" },
+      },
+    });
+
+    const dup = await postDeliver(baseUrl, {
+      request_id: "req-dup-chain-1",
+      kind: "ticket.created",
+      virtual_now: "2026-12-20T17:00:00Z",
+      payload: { ticket_id: "T-3", order_id: "O-1" },
+    });
+    assert.equal(dup.status, 200);
+    assert.equal(dup.body.status, "handled");
+    assert.match(dup.body.summary, /BR-1/);
+    assert.match(dup.body.summary, /BR-16/);
+    const merges = calls.filter((c) => c.tool === "helpdesk_merge");
+    assert.equal(merges.length, 1);
+    assert.deepEqual(merges[0].args, { ticket_id: "T-3", into_ticket_id: "T-1" });
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_reply").length, 0);
+  });
+
+  it("AC-9 / BR-4: catches allergen conflict when swap request says 'for Tuesday' or 'for next week'", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-sw1": { ticket_id: "T-sw1", customer: "cust-a", order_id: "O-sw1", text: "Swap my meal for Tuesday please" },
+        "T-sw2": { ticket_id: "T-sw2", customer: "cust-b", order_id: "O-sw2", text: "Can I swap my meal for next week?" },
+      },
+      orders: {
+        "O-sw1": { order_id: "O-sw1", customer: "cust-a", total: 4500, subscription_id: "sub-sw1" },
+        "O-sw2": { order_id: "O-sw2", customer: "cust-b", total: 4500, subscription_id: "sub-sw2" },
+      },
+      subscriptions: {
+        "sub-sw1": {
+          subscription_id: "sub-sw1",
+          customer: "cust-a",
+          delivery_day: "Tuesday",
+          allergens: ["nuts"],
+          swap_options: [{ name: "Green Curry Bowl", allergens: ["contains peanuts"] }],
+        },
+        "sub-sw2": {
+          subscription_id: "sub-sw2",
+          customer: "cust-b",
+          delivery_day: "Thursday",
+          allergens: ["nuts"],
+          swap_options: [
+            { name: "Almond Tagine", allergens: ["tree nuts"] },
+            { name: "Peanut Noodles", allergens: ["peanuts"] },
+          ],
+        },
+      },
+    });
+
+    for (const [reqId, ticketId, orderId] of [
+      ["req-ac9-day", "T-sw1", "O-sw1"],
+      ["req-ac9-week", "T-sw2", "O-sw2"],
+    ]) {
+      calls.length = 0;
+      const res = await postDeliver(baseUrl, {
+        request_id: reqId,
+        kind: "ticket.created",
+        virtual_now: "2026-12-20T17:00:00Z",
+        payload: { ticket_id: ticketId, order_id: orderId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.status, "handled");
+      assert.match(res.body.summary, /BR-4/);
+      assert.match(res.body.summary, /BR-15/);
+      assert.match(res.body.summary, /BR-16/);
+      assert.equal(calls.filter((c) => c.tool === "subscription_swap").length, 0);
+      assert.ok(calls.find((c) => c.tool === "helpdesk_reply").args.text.endsWith("The Larkspur Pantry team"));
+      assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    }
+  });
+
+  it("AC-27 / SEC-3: refuses payment record owner mismatch without leaking details or refunding", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-xpay": { ticket_id: "T-xpay", customer: "cust-A", order_id: "O-A", text: "Missing soup", meal_price: 1200 },
+      },
+      orders: {
+        "O-A": { order_id: "O-A", customer: "cust-A", total: 4500 },
+      },
+      payments: {
+        "O-A": { customer: "cust-B", paid: 4500, remaining: 4500 },
+      },
+    });
+
+    const res = await postDeliver(baseUrl, {
+      request_id: "req-xpay",
+      kind: "ticket.created",
+      virtual_now: "2026-12-20T17:00:00Z",
+      payload: { ticket_id: "T-xpay", order_id: "O-A" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.status, "handled");
+    assert.match(res.body.summary, /SEC-3/);
+    assert.match(res.body.summary, /BR-15/);
+    assert.match(res.body.summary, /BR-16/);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    const reply = calls.find((c) => c.tool === "helpdesk_reply").args.text;
+    assert.equal(reply.includes("cust-B"), false);
+    assert.ok(reply.endsWith("The Larkspur Pantry team"));
+  });
+
+  it("AC-25: returns HTTP 503 with no reply and no saved response on mutation outage, then completes on retry", async () => {
+    const dir = makeTempDir();
+    const store = createStore(dir);
+    const calls = [];
+    let failSkip = true;
+    const callWorld = async (tool, args, facts) => {
+      calls.push({ tool, args, facts });
+      if (tool === "helpdesk_get_ticket") {
+        return { ticket_id: "T-out", customer: "cust-out", order_id: "O-out", text: "Skip my Tuesday box" };
+      }
+      if (tool === "helpdesk_search") return [];
+      if (tool === "orders_get") {
+        return { order_id: "O-out", customer: "cust-out", total: 4500, subscription_id: "sub-out" };
+      }
+      if (tool === "orders_get_subscription") {
+        return { subscription_id: "sub-out", customer: "cust-out", delivery_day: "Tuesday", allergens: [] };
+      }
+      if (tool === "kitchen_get_cutoffs") return defaultCutoffs();
+      if (tool === "subscription_skip" && failSkip) {
+        throw Object.assign(new Error("timeout"), { code: "timeout" });
+      }
+      return { ok: true };
+    };
+    const world = createWorldClient({ store, callWorld, retryDelayMs: 1 });
+    const app = createApp({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        version: "0.2.0",
+        stateDir: dir,
+        worldGatewayUrl: "http://127.0.0.1:1",
+        worldGatewayToken: "top-secret-token-xyz123",
+      },
+      store,
+      world,
+    });
+    const port = await app.listen(0);
+    cleanup.push(async () => {
+      await app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const failed = await postDeliver(baseUrl, {
+      request_id: "req-ac25-skip",
+      kind: "ticket.created",
+      virtual_now: "2026-12-20T17:00:00Z",
+      payload: { ticket_id: "T-out", order_id: "O-out" },
+    });
+    assert.equal(failed.status, 503);
+    assert.equal(store.getRequestResponse("req-ac25-skip"), null);
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_reply").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_set_status").length, 0);
+
+    const skipCalls = calls.filter((c) => c.tool === "subscription_skip");
+    assert.equal(skipCalls.length, 3);
+    assert.deepEqual(skipCalls[0].facts, skipCalls[2].facts);
+
+    failSkip = false;
+    calls.length = 0;
+    const recovered = await postDeliver(baseUrl, {
+      request_id: "req-ac25-skip",
+      kind: "ticket.created",
+      virtual_now: "2026-12-20T17:00:10Z",
+      payload: { ticket_id: "T-out", order_id: "O-out" },
+    });
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "subscription_skip").length, 1);
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_reply").length, 1);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+  });
+
+  it("AC-18 / BR-9: defers office- customer box change with #office-orders approval (amount=0) and no mutation", async () => {
     const { baseUrl, calls, store } = await setupWorld({
       tickets: {
         "T-off": { ticket_id: "T-off", customer: "office-acme", order_id: "O-off", text: "Skip next Tuesday box please" },
@@ -554,7 +741,8 @@ describe("WF-1 & WF-2: ticket intake, duplicate merging, ownership, cutoffs, all
     });
     assert.equal(res.status, 200);
     assert.equal(res.body.status, "deferred");
-    assert.match(res.body.summary, /BR-8/);
+    assert.match(res.body.summary, /BR-9/);
+    assert.match(res.body.summary, /BR-17/);
     assert.equal(calls.filter((c) => c.tool === "subscription_skip").length, 0);
 
     const reqApproval = calls.find((c) => c.tool === "teamchat_request_approval");

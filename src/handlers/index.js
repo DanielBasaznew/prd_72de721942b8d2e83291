@@ -58,7 +58,7 @@ export async function dispatchDelivery({ envelope, store, world, config, handler
   if (!handler) {
     return {
       status: "rejected",
-      summary: `Unknown delivery kind '${envelope.kind}' rejected (FR-1, CON-1, SEC-5).`,
+      summary: `Unknown delivery kind '${envelope.kind}' rejected (FR-1, C-1, SEC-5).`,
     };
   }
 

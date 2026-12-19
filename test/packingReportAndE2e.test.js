@@ -162,7 +162,7 @@ describe("WF-7: schedule.packing_report and end-to-end security/acceptance verif
     assert.equal(first.status, 200);
     assert.equal(first.body.status, "handled");
     assert.match(first.body.summary, /FR-9/);
-    assert.match(first.body.summary, /BR-13/);
+    assert.match(first.body.summary, /BR-14/);
     assert.match(first.body.summary, /2026-W52/);
 
     const filed = calls.filter((c) => c.tool === "kitchen_file_packing_report");
@@ -173,6 +173,7 @@ describe("WF-7: schedule.packing_report and end-to-end security/acceptance verif
     assert.match(filed[0].args.summary, /Thursday: 0 skips, 1 pause, 0 swaps/);
     assert.match(filed[0].args.summary, /Saturday: 0 skips, 0 pauses, 1 swap/);
     assert.match(filed[0].args.summary, /Totals: 2 skips, 1 pause, 1 swap/);
+    assert.match(filed[0].args.summary, /BR-14/);
     assert.equal(store.getPackingReport("packing_report", "2026-W52")?.status, "filed");
 
     // Replay same request_id

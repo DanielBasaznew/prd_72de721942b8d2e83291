@@ -101,7 +101,7 @@ export function createApp({
       const label = typeof kind === "string" ? kind : String(kind);
       return sendJson(res, 200, normalizeResult({
         status: "rejected",
-        summary: `Unknown delivery kind '${label}' rejected with no state changes (FR-1, CON-1, SEC-5).`,
+        summary: `Unknown delivery kind '${label}' rejected with no state changes (FR-1, C-1, SEC-5).`,
       }, secretValues));
     }
 

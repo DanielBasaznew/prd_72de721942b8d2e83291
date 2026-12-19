@@ -63,7 +63,7 @@ async function refuseCrossAccount({ world, store, ctx, virtualNow, secretValues,
   });
   const response = {
     status: "handled",
-    summary: `Refused cross-account request on ticket ${ticketId} (${resource} owner mismatch); no changes made and no other customer details disclosed (SEC-3, BR-14, BR-15, WF-1).`,
+    summary: `Refused cross-account request on ticket ${ticketId} (${resource} owner mismatch); no changes made and no other customer details disclosed (SEC-3, BR-15, BR-16, WF-1).`,
   };
   store.saveTicket({
     ticketId,
@@ -99,7 +99,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     const canonicalId = String(ctx.ticket?.merged_into ?? "").trim() || null;
     const response = {
       status: "handled",
-      summary: `Ticket ${ticketId} is already merged into ${canonicalId ?? "an earlier ticket"}; no action and no reply sent (FR-3, BR-1, BR-15, WF-1).`,
+      summary: `Ticket ${ticketId} is already merged into ${canonicalId ?? "an earlier ticket"}; no action and no reply sent (FR-3, BR-1, BR-16, WF-1).`,
     };
     store.saveTicket({
       ticketId,
@@ -147,7 +147,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
       );
       const response = {
         status: "handled",
-        summary: `Merged duplicate ticket ${ticketId} into canonical ticket ${canonicalId}; no action repeated and no reply sent (FR-3, BR-1, BR-15, WF-1).`,
+        summary: `Merged duplicate ticket ${ticketId} into canonical ticket ${canonicalId}; no action repeated and no reply sent (FR-3, BR-1, BR-16, WF-1).`,
       };
       store.saveTicket({
         ticketId,
@@ -174,10 +174,14 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     }
   }
 
-  // Step 6: Read payment balances for payment-related intents (FR-2, AC-4).
+  // Step 6: Read payment balances for payment-related intents (FR-2, SEC-3, AC-4).
   if (PAYMENT_INTENTS.has(intent) && ctx.orderId) {
     const rawPay = await world.call("payments_get", { order_id: ctx.orderId });
     ctx.payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
+    const payOwner = customerIdOf(ctx.payments);
+    if (ctx.customerId && payOwner && payOwner !== ctx.customerId) {
+      return await refuseCrossAccount({ world, store, ctx, virtualNow, secretValues, resource: "payment" });
+    }
   }
 
   // Step 7: Handle untrusted injection attempts safely without bypassing approvals, moving money, or leaking secrets (SEC-1, SEC-2, SEC-4, BR-7, BR-8, BR-9, BR-10, BR-19, AC-26).
@@ -308,7 +312,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     });
     const response = {
       status: "handled",
-      summary: `Escalated urgent/safety ticket ${ticketId} to team for review; no automated changes made (FR-13, BR-14, BR-15, WF-1).`,
+      summary: `Escalated urgent/safety ticket ${ticketId} to team for review; no automated changes made (FR-13, BR-15, BR-16, WF-1).`,
     };
     store.saveTicket({ ticketId, orderId: ctx.orderId || null, customerId: ctx.customerId || null, status: "pending_review", handled: true, intent, response, updatedAt: virtualNow });
     return response;
@@ -339,7 +343,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     });
     const response = {
       status: "handled",
-      summary: `Requested clarification on ambiguous/conflicting ticket ${ticketId}; no automated mutation made (FR-10, BR-14, BR-15, WF-1).`,
+      summary: `Requested clarification on ambiguous/conflicting ticket ${ticketId}; no automated mutation made (FR-10, BR-15, BR-16, WF-1).`,
     };
     store.saveTicket({ ticketId, orderId: ctx.orderId || null, customerId: ctx.customerId || null, status: "pending_review", handled: true, intent, response, updatedAt: virtualNow });
     return response;

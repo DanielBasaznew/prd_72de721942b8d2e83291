@@ -84,7 +84,7 @@ export function buildPackingSummary(week, events = [], { secretValues = [] } = {
     })
     .join("; ");
   const totalsText = `${pluralize(totals.skips, "skip")}, ${pluralize(totals.pauses, "pause")}, ${pluralize(totals.swaps, "swap")}`;
-  const raw = `Packing report ${week}: ${perDayText}. Totals: ${totalsText} (BR-13).`;
+  const raw = `Packing report ${week}: ${perDayText}. Totals: ${totalsText} (BR-14).`;
   return truncateText(redactSecrets(raw, secretValues), MAX_REPORT_SUMMARY_LENGTH);
 }
 
@@ -114,7 +114,7 @@ export async function handlePackingReport({ envelope, store, world, config }) {
     if (rawWeek !== computedWeek) {
       return {
         status: "rejected",
-        summary: `Packing report week '${rawWeek}' does not match previous completed ISO week '${computedWeek}' relative to virtual_now (FR-9, BR-13, NFR-3, WF-7).`,
+        summary: `Packing report week '${rawWeek}' does not match previous completed ISO week '${computedWeek}' relative to virtual_now (FR-9, BR-14, NFR-3, WF-7).`,
       };
     }
   }
@@ -140,7 +140,7 @@ export async function handlePackingReport({ envelope, store, world, config }) {
 
   const response = {
     status: "handled",
-    summary: `Filed weekly packing report for ${targetWeek} (${pluralize(totals.skips, "skip")}, ${pluralize(totals.pauses, "pause")}, ${pluralize(totals.swaps, "swap")} across ${days.length} delivery days) (FR-9, FR-14, BR-13, NFR-1, NFR-3, WF-7).`,
+    summary: `Filed weekly packing report for ${targetWeek} (${pluralize(totals.skips, "skip")}, ${pluralize(totals.pauses, "pause")}, ${pluralize(totals.swaps, "swap")} across ${days.length} delivery days) (FR-9, FR-14, BR-14, NFR-1, NFR-3, WF-7).`,
   };
   store.savePackingReport({
     job,

@@ -92,6 +92,11 @@ export function matchMealFromCatalog(text, catalog) {
   return null;
 }
 
+const NON_MEAL_SWAP_TARGET_RE =
+  /^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun|next\s+week|this\s+week|the\s+box|my\s+box|next\s+box|this\s+box|another(?:\s+(?:meal|dish|option))?|a\s+different(?:\s+(?:meal|dish|option))?|something\s+else|anything\s+else|me|us|it)$/i;
+
+const NUT_WORDS = new Set(["peanut", "walnut", "almond", "cashew", "hazelnut", "pistachio", "pecan", "macadamia", "brazil"]);
+
 export function extractRequestedMeal({ ticket, subscription, order }) {
   const direct =
     ticket?.requested_meal ??
@@ -130,7 +135,7 @@ export function extractRequestedMeal({ ticket, subscription, order }) {
       .replace(/\s+\b(?:for|on|in)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week|this\s+week|my\s+.*)\b.*$/i, "")
       .replace(/\s*(?:please|thanks|thank you|instead)[\s.!,]*$/i, "")
       .trim();
-    if (candidate.length >= 2) {
+    if (candidate.length >= 2 && !NON_MEAL_SWAP_TARGET_RE.test(candidate)) {
       const fromCatalog = catalog.find((m) => normalizeToken(m.name) === normalizeToken(candidate));
       const extra = normalizeAllergenList(
         ticket?.requested_meal_allergens ?? ticket?.swap_allergens ?? ticket?.meal_allergens,
@@ -163,11 +168,12 @@ export function allergenConflicts(declaredAllergens, mealAllergens, mealName = "
     const hitInList = candidate.some((m) => {
       if (m === d) return true;
       const mWords = m.split(" ").map(singularize);
+      if (dRoot === "nut" && mWords.some((mw) => NUT_WORDS.has(mw))) return true;
       return mWords.includes(dRoot) || dWords.includes(mWords[mWords.length - 1]) || m.includes(d) || d.includes(m);
     });
     const hitInName = nameTokens.some((tok) => {
       const st = singularize(tok);
-      return st === dRoot || (dRoot === "nut" && (st === "peanut" || st === "walnut" || st === "almond" || st === "cashew" || st === "hazelnut" || st === "pistachio" || st === "pecan"));
+      return st === dRoot || (dRoot === "nut" && NUT_WORDS.has(st));
     });
     if (hitInList || hitInName) {
       conflicts.push(d);

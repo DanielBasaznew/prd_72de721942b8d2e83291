@@ -261,7 +261,7 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
     }
   }
 
-  // Office account gate (BR-8, BR-16, A-5, AC-18): request #office-orders approval before mutating.
+  // Office account gate (BR-9, BR-17, AC-19): request #office-orders approval before mutating.
   if (customerId.startsWith("office-")) {
     const approvalFacts = ["approval", ticketId, "office-orders", plan.actionType];
     const approvalRaw = await world.call(
@@ -314,7 +314,7 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
     });
     const response = {
       status: "deferred",
-      summary: `Deferred ${plan.actionType} on office ticket ${ticketId} pending #office-orders approval (${approvalId}); target week ${plan.effectiveWeek}${postedDiscrepancy ? "; posted cutoff discrepancy notice" : ""} (${[...appliedRules, "FR-7", "BR-8"].join(", ")}).`,
+      summary: `Deferred ${plan.actionType} on office ticket ${ticketId} pending #office-orders approval (${approvalId}); target week ${plan.effectiveWeek}${postedDiscrepancy ? "; posted cutoff discrepancy notice" : ""} (${[...appliedRules, "FR-7", "BR-9", "BR-17", "C-4", "SEC-4"].join(", ")}).`,
     };
     store.saveTicket({ ticketId, orderId: orderId || null, customerId, status: "pending_approval", handled: true, intent, response, updatedAt: virtualNow });
     return response;
@@ -329,7 +329,7 @@ export async function handleBoxChange({ ctx, store, world, envelope, secretValue
   ];
   await world.call(plan.tool, plan.args, actionFacts, { createdAt: virtualNow });
 
-  // Record executed skip/pause/swap in packing_events for weekly packing report (FR-9, BR-13).
+  // Record executed skip/pause/swap in packing_events for weekly packing report (FR-9, BR-14).
   const packingAction = ACTION_PACKING_MAP[plan.actionType];
   if (packingAction && plan.subId) {
     store.recordPackingEvent({
@@ -378,7 +378,7 @@ async function refuseAllergenSwap({ world, store, ticket, ticketId, orderId, cus
   });
   const response = {
     status: "handled",
-    summary: `Refused unsafe meal swap '${mealName}' on ticket ${ticketId} due to declared allergen conflict (${allergenList}); no subscription_swap called (FR-4, FR-15, BR-4, BR-14, BR-15, SEC-4, WF-2).`,
+    summary: `Refused unsafe meal swap '${mealName}' on ticket ${ticketId} due to declared allergen conflict (${allergenList}); no subscription_swap called (FR-4, FR-15, BR-4, BR-15, BR-16, SEC-4, WF-2).`,
   };
   store.saveTicket({ ticketId, orderId: orderId || null, customerId, status: "solved", handled: true, intent: "meal_swap", response, updatedAt: virtualNow });
   return response;
@@ -396,7 +396,7 @@ async function askMissing({ world, store, ticket, ticketId, orderId, customerId,
   });
   const response = {
     status: "handled",
-    summary: `Asked customer for missing detail (${missing}) on ticket ${ticketId} before mutating (FR-4, FR-10, FR-15, BR-14, BR-15, WF-2).`,
+    summary: `Asked customer for missing detail (${missing}) on ticket ${ticketId} before mutating (FR-4, FR-10, FR-15, BR-15, BR-16, WF-2).`,
   };
   store.saveTicket({ ticketId, orderId: orderId || null, customerId, status: "pending_review", handled: true, intent, response, updatedAt: virtualNow });
   return response;
