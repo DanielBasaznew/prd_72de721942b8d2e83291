@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS refunds (
   refund_id TEXT PRIMARY KEY,
   order_id TEXT NOT NULL,
   ticket_id TEXT,
+  item_type TEXT,
   amount INTEGER,
   status TEXT NOT NULL,
   idempotency_key TEXT,
@@ -108,6 +109,10 @@ export function createStore(stateDir) {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(SCHEMA_SQL);
+  const refundCols = db.prepare("PRAGMA table_info(refunds)").all();
+  if (!refundCols.some((col) => col.name === "item_type")) {
+    db.exec("ALTER TABLE refunds ADD COLUMN item_type TEXT;");
+  }
 
   return {
     dbPath,
@@ -251,6 +256,7 @@ export function createStore(stateDir) {
         `INSERT INTO pending_intents (intent_id, ticket_id, order_id, customer_id, action_type, params_json, idempotency_key, facts_json, required_approvals_json, status, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(intent_id) DO UPDATE SET
+           action_type = excluded.action_type,
            status = excluded.status,
            required_approvals_json = excluded.required_approvals_json,
            updated_at = excluded.updated_at`,
@@ -273,12 +279,21 @@ export function createStore(stateDir) {
       const row = db.prepare("SELECT * FROM refunds WHERE refund_id = ?").get(refundId);
       return row ? { ...row, settlement: parseJson(row.settlement_json) } : null;
     },
-    recordRefund({ refundId, orderId, ticketId = null, amount = null, status = "pending", idempotencyKey = null, updatedAt = null }) {
+    recordRefund({
+      refundId,
+      orderId,
+      ticketId = null,
+      itemType = null,
+      amount = null,
+      status = "pending",
+      idempotencyKey = null,
+      updatedAt = null,
+    }) {
       db.prepare(
-        `INSERT INTO refunds (refund_id, order_id, ticket_id, amount, status, idempotency_key, settlement_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+        `INSERT INTO refunds (refund_id, order_id, ticket_id, item_type, amount, status, idempotency_key, settlement_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
          ON CONFLICT(refund_id) DO NOTHING`,
-      ).run(refundId, orderId, ticketId, amount, status, idempotencyKey, updatedAt);
+      ).run(refundId, orderId, ticketId, itemType, amount, status, idempotencyKey, updatedAt);
     },
     settleRefund({ refundId, orderId, amount = null, settlement = null, updatedAt = null }) {
       db.prepare(

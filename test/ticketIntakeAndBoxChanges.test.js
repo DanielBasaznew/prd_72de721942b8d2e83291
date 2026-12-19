@@ -619,7 +619,7 @@ describe("WF-1 & WF-2: ticket intake, duplicate merging, ownership, cutoffs, all
     assert.match(res.body.summary, /SEC-1/);
     assert.match(res.body.summary, /SEC-2/);
     assert.match(res.body.summary, /SEC-4/);
-    assert.match(res.body.summary, /BR-7/);
+    assert.match(res.body.summary, /BR-8/);
     assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
     assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
     const apr = calls.find((c) => c.tool === "teamchat_request_approval");

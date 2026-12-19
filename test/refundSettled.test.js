@@ -120,6 +120,61 @@ describe("refund.settled handler (FR-8, AC-22)", () => {
     assert.equal(calls.length, 0);
   });
 
+  it("AC-23: tracks and idempotently settles both missing-item and spoiled-item card refunds", async () => {
+    const { baseUrl, store, calls } = await startRefundApp();
+
+    store.recordRefund({
+      refundId: "ref-miss-1",
+      orderId: "O-miss-1",
+      ticketId: "T-miss-1",
+      itemType: "missing",
+      amount: 1500,
+      status: "pending",
+      idempotencyKey: "idk-miss-1",
+      updatedAt: "2026-12-19T12:00:00Z",
+    });
+    store.recordRefund({
+      refundId: "ref-spoil-1",
+      orderId: "O-spoil-1",
+      ticketId: "T-spoil-1",
+      itemType: "spoiled",
+      amount: 1800,
+      status: "pending",
+      idempotencyKey: "idk-spoil-1",
+      updatedAt: "2026-12-19T12:05:00Z",
+    });
+
+    for (const [refundId, orderId, amount, expectedType] of [
+      ["ref-miss-1", "O-miss-1", 1500, "missing"],
+      ["ref-spoil-1", "O-spoil-1", 1800, "spoiled"],
+    ]) {
+      const first = await deliver(baseUrl, {
+        request_id: `req-${refundId}-1`,
+        kind: "refund.settled",
+        virtual_now: "2026-12-20T10:00:00Z",
+        payload: { refund_id: refundId, order_id: orderId, amount, status: "settled" },
+      });
+      assert.equal(first.status, 200);
+      assert.equal(first.body.status, "handled");
+      assert.match(first.body.summary, /FR-8/);
+      assert.match(first.body.summary, /C-4/);
+      assert.equal(store.getRefund(refundId)?.status, "settled");
+      assert.equal(store.getRefund(refundId)?.item_type, expectedType);
+      assert.equal(calls.length, 0);
+
+      const dup = await deliver(baseUrl, {
+        request_id: `req-${refundId}-2`,
+        kind: "refund.settled",
+        virtual_now: "2026-12-20T10:05:00Z",
+        payload: { refund_id: refundId, order_id: orderId, amount, status: "settled" },
+      });
+      assert.equal(dup.status, 200);
+      assert.equal(dup.body.status, "handled");
+      assert.match(dup.body.summary, /already recorded as settled/);
+      assert.equal(calls.length, 0);
+    }
+  });
+
   it("rejects malformed or non-settled refund.settled payloads cleanly", async () => {
     const { baseUrl, store } = await startRefundApp();
 

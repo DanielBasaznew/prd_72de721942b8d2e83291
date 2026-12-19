@@ -1,6 +1,7 @@
 import { normalizeText } from "./classifier.js";
 import { parseMinorUnits } from "./normalize.js";
 
+export const MISSING_ITEM_APPROVAL_THRESHOLD = 2000;
 export const ACCOUNTS_APPROVAL_THRESHOLD = 30000;
 
 const TICKET_PRICE_FIELDS = [
@@ -196,14 +197,24 @@ export function resolveMealAmount({ ticket, order }) {
 
 /**
  * Determines required approval channels for a refund or store credit (BR-7, BR-8, BR-9, BR-10).
+ * - office- customers always require Tomás in #office-orders (BR-9).
+ * - Missing-item refunds strictly > 2000 minor units (€20.00) require Aoife in #accounts (BR-7).
+ * - Non-missing refunds/credits (including spoiled-item card refunds) >= 30000 minor units (€300.00)
+ *   require Aoife in #accounts (BR-8).
+ * - When both apply, dual approval is required (BR-10).
  */
-export function requiredApprovalChannels({ customerId, amount }) {
+export function requiredApprovalChannels({ customerId, amount, isMissingItem = false }) {
   const channels = [];
   if (String(customerId ?? "").startsWith("office-")) {
     channels.push("office-orders");
   }
-  if (Number.isInteger(amount) && amount >= ACCOUNTS_APPROVAL_THRESHOLD) {
-    channels.push("accounts");
+  if (Number.isInteger(amount)) {
+    const needsAccounts = isMissingItem
+      ? amount > MISSING_ITEM_APPROVAL_THRESHOLD
+      : amount >= ACCOUNTS_APPROVAL_THRESHOLD;
+    if (needsAccounts) {
+      channels.push("accounts");
+    }
   }
   return channels;
 }

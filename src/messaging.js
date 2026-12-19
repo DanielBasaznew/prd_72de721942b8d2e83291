@@ -25,7 +25,7 @@ const TOOL_NAME_PATTERN = new RegExp(
 );
 
 const INTERNAL_THRESHOLD_PATTERN =
-  /\b(?:approval threshold|threshold of|>=?\s*€?\s*300(?:\.00)?|30000\s*minor\s*units?)\b/gi;
+  /\b(?:approval threshold|threshold of|>=?\s*€?\s*300(?:\.00)?|30000\s*minor\s*units?|2000\s*minor\s*units?)\b|>\s*€?\s*20(?:\.00)?\b/gi;
 
 const STACK_OR_ERROR_PATTERN =
   /\b(?:WorldError|OutageError|DefinitiveError|ECONNREFUSED|ECONNRESET|ETIMEDOUT|bad_gateway_answer|idempotency_key)\b/gi;

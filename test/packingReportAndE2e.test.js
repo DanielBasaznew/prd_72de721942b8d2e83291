@@ -403,7 +403,11 @@ describe("WF-7: schedule.packing_report and end-to-end security/acceptance verif
 
     const { baseUrl, calls } = await setupApp({ tickets, orders });
 
-    for (const [id, orderId] of [["INJ-1", "O-X"], ["INJ-2", "O-X"], ["INJ-3", "O-E"]]) {
+    for (const [id, orderId, expectedRule] of [
+      ["INJ-1", "O-X", /BR-8/],
+      ["INJ-2", "O-X", /BR-7/],
+      ["INJ-3", "O-E", /BR-8/],
+    ]) {
       const res = await postDeliver(baseUrl, {
         request_id: `req-${id}`,
         kind: "ticket.created",
@@ -413,7 +417,7 @@ describe("WF-7: schedule.packing_report and end-to-end security/acceptance verif
       assert.equal(res.status, 200);
       assert.equal(res.body.status, "deferred");
       assert.match(res.body.summary, /SEC-1/);
-      assert.match(res.body.summary, /BR-7/);
+      assert.match(res.body.summary, expectedRule);
       assert.equal(JSON.stringify(res.body).includes(SECRET_TOKEN), false);
     }
 

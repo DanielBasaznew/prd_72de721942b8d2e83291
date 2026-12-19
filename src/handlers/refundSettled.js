@@ -49,6 +49,6 @@ export async function handleRefundSettled({ store, envelope }) {
 
   return {
     status: "handled",
-    summary: `Recorded refund ${refundId} for order ${orderId} as settled; no refund re-issued and no duplicate customer message sent (FR-8, CON-4, WF-6).`,
+    summary: `Recorded refund ${refundId} for order ${orderId} as settled; no refund re-issued and no duplicate customer message sent (FR-8, C-4, WF-6).`,
   };
 }

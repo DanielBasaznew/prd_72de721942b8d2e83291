@@ -1,6 +1,6 @@
 # #6 Lower missing-item approval to >€20 and switch spoiled items to card refunds
 
-- State: open
+- State: closed (by the commit with the trailer "Issue: #6" that changes this line)
 - Order: larkspur-change-1
 - Run: 01a29009-1c37-7140-b440-03945c4317f4
 - Remote: https://github.com/DanielBasaznew/prd_72de721942b8d2e83291/issues/6

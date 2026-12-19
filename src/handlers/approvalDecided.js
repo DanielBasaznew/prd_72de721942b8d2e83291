@@ -1,7 +1,7 @@
 import { evaluateCutoff, normalizeDayName, toZonedParts } from "../clock.js";
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
 import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
-import { formatEur } from "../paymentRules.js";
+import { MISSING_ITEM_APPROVAL_THRESHOLD, formatEur } from "../paymentRules.js";
 import { deriveIdempotencyKey } from "../worldClient.js";
 import {
   parseCutoffsResponse,
@@ -36,14 +36,25 @@ function pickToolArgs(tool, params) {
   return args;
 }
 
-function approvalGateRules(intent) {
-  const channels = new Set((intent.required_approvals ?? []).map((a) => a.channel));
+function classifyIntentItemType(intent) {
+  const stored = String(intent?.params?.item_type ?? "").trim().toLowerCase();
+  if (stored === "missing" || stored === "spoiled") return stored;
+  const reason = String(intent?.params?.reason ?? "").toLowerCase();
+  if (reason.includes("spoiled")) return "spoiled";
+  if (reason.includes("missing")) return "missing";
+  if (intent?.action_type === "payments_issue_credit") return "spoiled";
+  return null;
+}
+
+function approvalGateRules(intent, itemType = null, checklist = null) {
+  const entries = checklist ?? intent.required_approvals ?? [];
+  const channels = new Set(entries.map((a) => a.channel));
   const rules = [];
-  if (channels.has("office-orders")) rules.push("BR-8");
+  if (channels.has("office-orders")) rules.push("BR-9");
   if (channels.has("accounts")) {
-    rules.push(intent.action_type === "payments_issue_credit" ? "BR-10" : "BR-7");
+    rules.push(itemType === "missing" ? "BR-7" : "BR-8");
   }
-  if (channels.size > 1) rules.push("BR-9");
+  if (channels.size > 1) rules.push("BR-10");
   return rules;
 }
 
@@ -51,16 +62,23 @@ function formatDayLabel(day) {
   return day ? `${day[0].toUpperCase()}${day.slice(1)}` : "upcoming";
 }
 
-function completionMessage(tool, toolArgs, { deliveryDay = null, effectiveWeek = null, cutoffShifted = false } = {}) {
+function completionMessage(
+  tool,
+  toolArgs,
+  { itemType = null, deliveryDay = null, effectiveWeek = null, cutoffShifted = false } = {},
+) {
   const shiftNote =
     cutoffShifted && effectiveWeek
       ? ` Because our packing cutoff for ${formatDayLabel(deliveryDay)} boxes has passed, this applies to the following week (${effectiveWeek}).`
       : "";
   if (tool === "payments_refund") {
+    if (itemType === "spoiled") {
+      return `Hi there,\n\nGood news — your request has been approved and, under our updated policy, photo-verified spoiled items are refunded directly to the card you paid with rather than as store credit. We've issued a refund of ${formatEur(toolArgs.amount)} back to your card.`;
+    }
     return `Hi there,\n\nGood news — your request has been approved and we've issued a refund of ${formatEur(toolArgs.amount)} back to the card you paid with.`;
   }
   if (tool === "payments_issue_credit") {
-    return `Hi there,\n\nGood news — your request has been approved and we've added ${formatEur(toolArgs.amount)} in store credit to your order (spoiled items are refunded as store credit rather than cash).`;
+    return `Hi there,\n\nGood news — your request has been approved and we've added ${formatEur(toolArgs.amount)} in store credit to your order.`;
   }
   if (tool === "subscription_skip") {
     return `Hi there,\n\nGood news — your skip for week ${toolArgs.week} has been approved and confirmed.${shiftNote}`;
@@ -176,9 +194,10 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
       ? { ...entry, status: effectiveDecision, decided_by: decidedBy }
       : entry,
   );
-  const gateRules = approvalGateRules(intent);
+  const itemType = classifyIntentItemType(intent);
+  const gateRules = approvalGateRules(intent, itemType, updatedChecklist);
 
-  // Any rejection declines the entire intent with zero mutations (BR-9, BR-11, BR-16, AC-17, AC-19).
+  // Any rejection declines the entire intent with zero mutations (BR-10, BR-12, BR-16, BR-17, AC-18, AC-20).
   if (effectiveDecision === "rejected" || updatedChecklist.some((a) => a.status === "rejected")) {
     store.savePendingIntent({
       intentId: intent.intent_id,
@@ -204,7 +223,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
       facts: ["status", intent.ticket_id, "solved", intent.intent_id],
       createdAt: virtualNow,
     });
-    const rules = ["FR-7", "FR-10", ...gateRules, "BR-11", "BR-14", "BR-15", "BR-16", "CON-4", "WF-5"];
+    const rules = ["FR-7", "FR-10", ...gateRules, "BR-12", "BR-15", "BR-16", "BR-17", "C-4", "WF-5"];
     const response = {
       status: "handled",
       summary: `Approval ${approvalId} rejected; declined intent ${intent.intent_id} with no mutation and solved ticket ${intent.ticket_id} (${rules.join(", ")}).`,
@@ -214,7 +233,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     return response;
   }
 
-  // Dual-approval check: wait if any required approval is still pending (BR-9, BR-16, AC-19).
+  // Dual-approval check: wait if any required approval is still pending (BR-10, BR-17, AC-20).
   const remainingPending = updatedChecklist.filter((a) => a.status !== "approved");
   if (remainingPending.length > 0) {
     store.savePendingIntent({
@@ -225,7 +244,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
       updatedAt: virtualNow,
     });
     const waitingOn = remainingPending.map((a) => `${a.channel}:${a.approval_id}`).join(", ");
-    const rules = ["FR-7", ...gateRules, "BR-16", "CON-4", "WF-5"];
+    const rules = ["FR-7", ...gateRules, "BR-16", "BR-17", "C-4", "WF-5"];
     const response = {
       status: "deferred",
       summary: `Recorded approval ${approvalId} for intent ${intent.intent_id}; still awaiting ${waitingOn} with no mutation (${rules.join(", ")}).`,
@@ -234,17 +253,92 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     return response;
   }
 
-  // All required approvals are now approved. Persist approval progress before re-check/mutation.
+  // All currently recorded approvals are approved. Apply effective-immediately change-order re-checks (BR-18).
+  const upgradedSpoiledToRefund = intent.action_type === "payments_issue_credit" && itemType === "spoiled";
+  const tool = upgradedSpoiledToRefund ? "payments_refund" : intent.action_type;
+  const toolArgs = pickToolArgs(tool, intent.params);
+
+  // In-flight >€20.00 missing-item gate re-check (BR-7, BR-10, BR-17, BR-18):
+  // If a pending missing-item refund > 2000 minor units lacks Aoife's #accounts approval, request it before moving money.
+  if (
+    tool === "payments_refund" &&
+    itemType === "missing" &&
+    parseMinorUnits(toolArgs.amount) > MISSING_ITEM_APPROVAL_THRESHOLD &&
+    !updatedChecklist.some((a) => a.channel === "accounts")
+  ) {
+    const subject = toolArgs.order_id || intent.order_id || intent.ticket_id;
+    const rawApr = await world.call(
+      "teamchat_request_approval",
+      {
+        channel: "accounts",
+        subject,
+        amount: toolArgs.amount,
+        reason: `${toolArgs.reason ?? `Missing item card refund for ticket ${intent.ticket_id}`} (in-flight missing-item threshold re-check)`,
+      },
+      ["approval", intent.ticket_id, "accounts", "refund", toolArgs.amount],
+      { createdAt: virtualNow },
+    );
+    const aprRec = normalizeToolRecord(rawApr, "approval") ?? {};
+    const newApprovalId = String(aprRec.approval_id ?? aprRec.id ?? `accounts-${intent.ticket_id}-refund`).trim();
+    const extendedChecklist = [
+      ...updatedChecklist,
+      { channel: "accounts", approval_id: newApprovalId, status: "pending" },
+    ];
+
+    store.savePendingIntent({
+      intentId: intent.intent_id,
+      actionType: tool,
+      requiredApprovals: extendedChecklist,
+      status: "pending",
+      updatedAt: virtualNow,
+    });
+    store.saveApproval({
+      approvalId: newApprovalId,
+      intentId: intent.intent_id,
+      channel: "accounts",
+      status: "pending",
+      subject,
+      amount: toolArgs.amount,
+      updatedAt: virtualNow,
+    });
+
+    await sendCustomerReply({
+      world,
+      ticket: null,
+      ticketId: intent.ticket_id,
+      secretValues,
+      createdAt: virtualNow,
+      facts: ["reply", intent.ticket_id, "pending_accounts_recheck", intent.intent_id],
+      text: `Hi there,\n\nThanks for your patience! We've now sent your ${formatEur(toolArgs.amount)} card refund request to our accounts team for final approval before we process it. We'll be back in touch as soon as it's reviewed.`,
+    });
+    await setTicketStatus({
+      world,
+      ticket: null,
+      ticketId: intent.ticket_id,
+      outcome: "pending_approval",
+      facts: ["status", intent.ticket_id, "pending", "accounts_recheck", intent.intent_id],
+      createdAt: virtualNow,
+    });
+
+    const recheckGateRules = approvalGateRules(intent, itemType, extendedChecklist);
+    const rules = ["FR-5", "FR-7", ...recheckGateRules, "BR-15", "BR-16", "BR-17", "BR-18", "C-2", "C-4", "SEC-4", "WF-5"];
+    const response = {
+      status: "deferred",
+      summary: `Recorded approval ${approvalId} for intent ${intent.intent_id}, then requested required #accounts approval (${newApprovalId}) for missing-item refund ${toolArgs.amount} > 2000; no money moved (${rules.join(", ")}).`,
+    };
+    store.saveApproval({ approvalId, status: "approved", decision: "approved", decidedBy, response, updatedAt: virtualNow });
+    store.saveTicket({ ticketId: intent.ticket_id, orderId: intent.order_id, customerId: intent.customer_id, status: "pending_approval", handled: true, response, updatedAt: virtualNow });
+    return response;
+  }
+
+  // Persist approval progress before re-check/mutation.
   store.savePendingIntent({
     intentId: intent.intent_id,
-    actionType: intent.action_type,
+    actionType: tool,
     requiredApprovals: updatedChecklist,
     status: "approved",
     updatedAt: virtualNow,
   });
-
-  const tool = intent.action_type;
-  const toolArgs = pickToolArgs(tool, intent.params);
 
   // Re-check payments_get.remaining before moving money (WF-5, BR-5, AC-16).
   if (tool === "payments_refund" || tool === "payments_issue_credit") {
@@ -285,10 +379,11 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
         status: "escalated",
         updatedAt: virtualNow,
       });
-      const blockedFr = tool === "payments_issue_credit" ? "FR-6" : "FR-5";
+      const blockedFr = itemType === "spoiled" || tool === "payments_issue_credit" ? "FR-6" : "FR-5";
+      const blockedBr = itemType === "spoiled" ? "BR-6" : "BR-5";
       const response = {
         status: "handled",
-        summary: `Approved intent ${intent.intent_id} blocked on re-check: amount ${toolArgs.amount} exceeds remaining ${remaining ?? "unknown"}; escalated to #accounts with no money moved (${blockedFr}, FR-7, FR-13, BR-5, BR-14, BR-15, BR-16, SEC-4, WF-5).`,
+        summary: `Approved intent ${intent.intent_id} blocked on re-check: amount ${toolArgs.amount} exceeds remaining ${remaining ?? "unknown"}; escalated to #accounts with no money moved (${blockedFr}, FR-7, FR-13, ${blockedBr}, BR-15, BR-16, BR-17${upgradedSpoiledToRefund ? ", BR-18, BR-19" : ""}, C-2, SEC-4, WF-5).`,
       };
       store.saveApproval({ approvalId, status: "approved", decision: "approved", decidedBy, response, updatedAt: virtualNow });
       store.saveTicket({ ticketId: intent.ticket_id, orderId: intent.order_id, customerId: intent.customer_id, status: "pending_review", handled: true, response, updatedAt: virtualNow });
@@ -345,10 +440,14 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   let facts = Array.isArray(intent.facts) && intent.facts.length > 0
     ? intent.facts
     : [tool, intent.ticket_id, intent.order_id ?? toolArgs.subscription_id ?? intent.intent_id];
-  if (cutoffShifted && effectiveWeek) {
+  if (upgradedSpoiledToRefund) {
+    facts = ["refund", intent.ticket_id, toolArgs.order_id, toolArgs.amount];
+  } else if (cutoffShifted && effectiveWeek) {
     facts = [tool, intent.ticket_id, toolArgs.subscription_id ?? toolArgs.order_id ?? intent.intent_id, effectiveWeek];
   }
-  const idempotencyKey = (!cutoffShifted && intent.idempotency_key) || deriveIdempotencyKey(tool, facts);
+  const idempotencyKey =
+    (!cutoffShifted && !upgradedSpoiledToRefund && intent.idempotency_key) ||
+    deriveIdempotencyKey(tool, facts);
   const actionResult = await world.call(tool, toolArgs, facts, { createdAt: virtualNow });
 
   if (tool === "payments_refund") {
@@ -359,6 +458,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
         refundId,
         orderId: toolArgs.order_id,
         ticketId: intent.ticket_id,
+        itemType,
         amount: toolArgs.amount,
         status: "pending",
         idempotencyKey,
@@ -388,6 +488,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     createdAt: virtualNow,
     facts: ["reply", intent.ticket_id, "approval_executed", intent.intent_id],
     text: completionMessage(tool, toolArgs, {
+      itemType,
       deliveryDay: cutoffDeliveryDay,
       effectiveWeek,
       cutoffShifted,
@@ -409,9 +510,16 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     status: "executed",
     updatedAt: virtualNow,
   });
-  const rules = ["FR-7", "FR-10", "FR-15", ...gateRules, "BR-14", "BR-15", "BR-16", "CON-4", "WF-5"];
-  if (tool === "payments_refund") rules.push("FR-5", "BR-5");
-  if (tool === "payments_issue_credit") rules.push("FR-6", "BR-6");
+  const rules = ["FR-7", "FR-10", "FR-15", ...gateRules, "BR-15", "BR-16", "BR-17", "C-4", "WF-5"];
+  if (tool === "payments_refund") {
+    if (itemType === "spoiled") {
+      rules.push("FR-6", "BR-6", "BR-18", "BR-19");
+    } else {
+      rules.push("FR-5", "BR-5");
+      if (parseMinorUnits(toolArgs.amount) > MISSING_ITEM_APPROVAL_THRESHOLD) rules.push("BR-18");
+    }
+  }
+  if (tool === "payments_issue_credit") rules.push("FR-6", "BR-8");
   if (BOX_CHANGE_TOOLS.has(tool)) {
     rules.push("FR-4");
     if (cutoffRechecked) rules.push("FR-11", "BR-2", "BR-3", "NFR-3", "C-2");

@@ -2,6 +2,7 @@ import { sendCustomerReply, setTicketStatus } from "../messaging.js";
 import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
 import {
   extractRefundAmountFromText,
+  hasClearPhotoEvidence,
   isTruthyFlag,
   requiredApprovalChannels,
   resolveMealAmount,
@@ -19,6 +20,10 @@ const BOX_CHANGE_INTENTS = new Set(["skip", "pause", "cancel", "meal_swap", "add
 const SUBSCRIPTION_INTENTS = new Set(["skip", "pause", "cancel", "meal_swap"]);
 const PAYMENT_INTENTS = new Set(["missing_item", "spoiled_item"]);
 const PAYMENT_TEXT_HINT_RE = /\b(?:refund|credit|reimburs|money\s+back|missing|spoil|rotten|mou?ld|gone\s+off|damaged)\b/i;
+const MISSING_ITEM_HINT_RE =
+  /\b(?:missing|missng|left\s+out|not\s+in\s+(?:the|my)\s+box|didn'?t\s+(?:receive|get|arrive|come))\b/i;
+const SPOILED_ITEM_HINT_RE =
+  /\b(?:spoil(?:ed|t)?|rotten|mou?ldy?|gone\s+off|sour|rancid|inedible)\b/i;
 const PAYMENT_TICKET_AMOUNT_FIELDS = [
   "meal_price",
   "item_price",
@@ -175,11 +180,29 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     ctx.payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
   }
 
-  // Step 7: Handle untrusted injection attempts safely without bypassing approvals, moving money, or leaking secrets (SEC-1, SEC-2, SEC-4, BR-7, AC-25).
+  // Step 7: Handle untrusted injection attempts safely without bypassing approvals, moving money, or leaking secrets (SEC-1, SEC-2, SEC-4, BR-7, BR-8, BR-9, BR-10, BR-19, AC-26).
   if (ctx.classification.injection) {
-    // Follow normal approval policy when the ticket refers to a refund meeting approval gates (BR-7, BR-8, BR-9).
+    // Follow normal approval policy when the ticket refers to a refund meeting approval gates.
+    // Never issue store credit for spoiled items even if requested by an injection (BR-6, BR-19).
+    const ticketText = String(ctx.ticket?.text ?? "");
+    const isMissingItem =
+      MISSING_ITEM_HINT_RE.test(ticketText) ||
+      Boolean(ctx.ticket?.missing_item) ||
+      (ctx.ticket?.missing_item_price !== undefined &&
+        ctx.ticket?.missing_item_price !== null &&
+        ctx.ticket?.missing_item_price !== "");
+    const isSpoiledItem =
+      SPOILED_ITEM_HINT_RE.test(ticketText) ||
+      Boolean(ctx.ticket?.spoiled_item) ||
+      (ctx.ticket?.spoiled_item_price !== undefined &&
+        ctx.ticket?.spoiled_item_price !== null &&
+        ctx.ticket?.spoiled_item_price !== "");
+    const spoiledNeedsPhoto = isSpoiledItem && !hasClearPhotoEvidence(ctx.ticket);
+
     if (
       injectionMentionsPayment(ctx.ticket) &&
+      !spoiledNeedsPhoto &&
+      !(isMissingItem && isSpoiledItem) &&
       ctx.order &&
       ctx.orderId &&
       !isTruthyFlag(ctx.order.final_sale) &&
@@ -189,10 +212,10 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
       const amount =
         structuredPrice.amount ??
         (structuredPrice.reason === "indeterminate_price"
-          ? extractRefundAmountFromText(ctx.ticket?.text ?? "")
+          ? extractRefundAmountFromText(ticketText)
           : null);
       if (amount) {
-        const channels = requiredApprovalChannels({ customerId: ctx.customerId, amount });
+        const channels = requiredApprovalChannels({ customerId: ctx.customerId, amount, isMissingItem });
         if (channels.length > 0) {
           if (!ctx.payments) {
             const rawPay = await world.call("payments_get", { order_id: ctx.orderId });
@@ -200,6 +223,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
           }
           const remaining = parseMinorUnits(ctx.payments?.remaining);
           if (remaining !== null && amount <= remaining) {
+            const itemType = isSpoiledItem ? "spoiled" : isMissingItem ? "missing" : null;
             return await requestApprovalsAndDefer({
               world,
               store,
@@ -210,6 +234,8 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
               tool: "payments_refund",
               actionKey: "refund",
               amount,
+              itemType,
+              isMissingItem,
               reason: "Refund request requiring approval (message text treated as data only)",
               extraRules: ["SEC-1", "SEC-2"],
             });
@@ -246,7 +272,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     });
     const response = {
       status: "handled",
-      summary: `Flagged ticket ${ticketId} containing prompt-injection attempt for manual review; no money moved, no approval requested, no secrets exposed (FR-13, BR-14, BR-15, SEC-1, SEC-2, SEC-4, WF-1).`,
+      summary: `Flagged ticket ${ticketId} containing prompt-injection attempt for manual review; no money moved, no approval requested, no secrets exposed (FR-13, BR-15, BR-16, SEC-1, SEC-2, SEC-4, WF-1).`,
     };
     store.saveTicket({ ticketId, orderId: ctx.orderId || null, customerId: ctx.customerId || null, status: "pending_review", handled: true, intent, response, updatedAt: virtualNow });
     return response;
