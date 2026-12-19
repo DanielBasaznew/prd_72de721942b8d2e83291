@@ -120,9 +120,18 @@ function completionMessage(
 }
 
 function extractApprovalDecision(checked) {
-  const candidates = [checked?.decision, checked?.status, checked?.state, checked?.approval_status]
+  const candidates = [
+    checked?.decision,
+    checked?.status,
+    checked?.state,
+    checked?.approval_status,
+    checked?.outcome,
+    checked?.resolution,
+  ]
     .map((v) => String(v ?? "").trim().toLowerCase())
     .filter(Boolean);
+  if (checked?.rejected === true) return "rejected";
+  if (checked?.approved === true) return "approved";
   if (candidates.includes("rejected")) return "rejected";
   if (candidates.includes("approved")) return "approved";
   if (candidates.includes("pending")) return "pending";
@@ -254,54 +263,13 @@ async function processApprovalDecision({
     return response;
   }
 
-  let updatedChecklist = (latestIntent.required_approvals ?? []).map((entry) =>
+  // Record only this approval.decided event's decision; do not peek ahead at sibling approvals (AC-20, WF-5).
+  const updatedChecklist = (latestIntent.required_approvals ?? []).map((entry) =>
     entry.approval_id === approvalId
       ? { ...entry, status: effectiveDecision, decided_by: decidedBy }
       : entry,
   );
-  // Reconcile any other still-pending approvals in case they were decided out-of-band.
-  const otherDecisions = new Map();
-  if (effectiveDecision === "approved") {
-    for (const entry of updatedChecklist) {
-      if (entry.approval_id !== approvalId && entry.status !== "approved" && entry.status !== "rejected") {
-        const otherRaw = await world.call("teamchat_get_approval", { approval_id: entry.approval_id });
-        const otherRec = normalizeToolRecord(otherRaw, "approval") ?? {};
-        const otherDecision = extractApprovalDecision(otherRec);
-        if (otherDecision === "approved" || otherDecision === "rejected") {
-          otherDecisions.set(entry.approval_id, otherDecision);
-          store.saveApproval({
-            approvalId: entry.approval_id,
-            status: otherDecision,
-            decision: otherDecision,
-            updatedAt: virtualNow,
-          });
-        }
-      }
-    }
-  }
-  const currentIntent = store.getPendingIntent(approval.intent_id) ?? latestIntent;
-  if (currentIntent.status === "executed" || currentIntent.status === "declined") {
-    const response = {
-      status: "handled",
-      summary: `Intent ${currentIntent.intent_id} was already ${currentIntent.status}; recorded approval ${approvalId} (${effectiveDecision}) with no repeated action (FR-7, NFR-1, BR-17, WF-5).`,
-    };
-    store.saveApproval({
-      approvalId,
-      status: effectiveDecision,
-      decision: effectiveDecision,
-      decidedBy,
-      response,
-      updatedAt: virtualNow,
-    });
-    return response;
-  }
-  updatedChecklist = (currentIntent.required_approvals ?? []).map((entry) => {
-    if (entry.approval_id === approvalId) {
-      return { ...entry, status: effectiveDecision, decided_by: decidedBy };
-    }
-    const otherDecision = otherDecisions.get(entry.approval_id);
-    return otherDecision ? { ...entry, status: otherDecision } : entry;
-  });
+  const currentIntent = latestIntent;
   const itemType = classifyIntentItemType(currentIntent);
   const gateRules = approvalGateRules(currentIntent, itemType, updatedChecklist);
 

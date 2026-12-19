@@ -1,6 +1,7 @@
 import { classifyTicketText } from "../classifier.js";
 import { isMergedTicket } from "../messaging.js";
 import { normalizeToolRecord } from "../normalize.js";
+import { hasClearPhotoEvidence } from "../paymentRules.js";
 
 function extractIdList(result, keys) {
   if (Array.isArray(result)) return result;
@@ -118,6 +119,10 @@ export async function findCanonicalDuplicate({
 
     const targetClassified = classifyTicketText(target.text ?? "");
     if (!issuesMatch(targetClassified.intent, intent, target.text, ticket.text)) continue;
+    // Do not merge a photo-verified spoiled-item follow-up into an earlier ticket that lacked photo evidence.
+    if (intent === "spoiled_item" && hasClearPhotoEvidence(ticket) && !hasClearPhotoEvidence(target)) {
+      continue;
+    }
 
     seenCandidates.add(targetId);
     candidates.push(target);

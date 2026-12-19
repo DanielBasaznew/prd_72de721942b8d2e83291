@@ -674,4 +674,94 @@ describe("WF-3 & WF-4: missing-item refunds, spoiled-item credits, and exception
     assert.equal(calls.filter((c) => c.tool === "helpdesk_set_status").length, 0);
     assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 3);
   });
+
+  it("handles spoiled-item photo/price aliases, 'replace with store credit', and follow-up photo ticket without dropping refund", async () => {
+    const { baseUrl, calls, store } = await setupWorld({
+      tickets: {
+        "T-sp-alias": {
+          ticket_id: "T-sp-alias",
+          customer: "cust-sp",
+          order_id: "O-sp-a",
+          text: "The salmon arrived spoiled, can you replace it with store credit? I paid €18.00 for the spoiled salmon. Photo of the salmon is attached.",
+          attachments: [{ type: "file", filename: "salmon.jpg" }],
+        },
+        "T-sp-count": {
+          ticket_id: "T-sp-count",
+          customer: "cust-sp",
+          order_id: "O-sp-c",
+          text: "My soup was warm on arrival and smells foul, 16€ please refund.",
+          photo_count: 1,
+        },
+        "T-sp-followup-old": {
+          ticket_id: "T-sp-followup-old",
+          customer: "cust-sp",
+          order_id: "O-sp-f",
+          text: "My risotto arrived spoiled.",
+          created_at: "2026-12-21T09:00:00Z",
+          meal_price_cents: 1400,
+        },
+        "T-sp-followup-photo": {
+          ticket_id: "T-sp-followup-photo",
+          customer: "cust-sp",
+          order_id: "O-sp-f",
+          text: "My risotto arrived spoiled — photo enclosed.",
+          created_at: "2026-12-21T09:30:00Z",
+          photo_status: "verified",
+          meal_price_cents: 1400,
+        },
+      },
+      orders: {
+        "O-sp-a": { order_id: "O-sp-a", customer: "cust-sp", total: 4500 },
+        "O-sp-c": { order_id: "O-sp-c", customer: "cust-sp", total: 4500 },
+        "O-sp-f": { order_id: "O-sp-f", customer: "cust-sp", total: 4500 },
+      },
+      payments: {
+        "O-sp-a": { paid: 4500, remaining: 4500 },
+        "O-sp-c": { paid: 4500, remaining: 4500 },
+        "O-sp-f": { paid: 4500, remaining: 4500 },
+      },
+    });
+
+    // 1. "replace it with store credit" + "I paid €18.00 for the spoiled salmon" + generic file attachment
+    const r1 = await postDeliver(baseUrl, {
+      request_id: "req-sp-alias",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-sp-alias", order_id: "O-sp-a" },
+    });
+    assert.equal(r1.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 1800);
+    assert.match(calls.find((c) => c.tool === "helpdesk_reply").args.text, /updated policy/i);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    assert.equal(store.getRefund("ref-1")?.item_type, "spoiled");
+
+    // 2. photo_count + trailing € ("16€") + spoiled synonyms ("warm on arrival", "foul")
+    calls.length = 0;
+    const r2 = await postDeliver(baseUrl, {
+      request_id: "req-sp-count",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:05:00Z",
+      payload: { ticket_id: "T-sp-count", order_id: "O-sp-c" },
+    });
+    assert.equal(r2.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 1600);
+    assert.equal(store.getRefund("ref-2")?.item_type, "spoiled");
+
+    // 3. Follow-up ticket with photo_status:"verified" is NOT merged into earlier no-photo ticket
+    calls.length = 0;
+    const r3 = await postDeliver(baseUrl, {
+      request_id: "req-sp-followup",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:10:00Z",
+      payload: { ticket_id: "T-sp-followup-photo", order_id: "O-sp-f" },
+    });
+    assert.equal(r3.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_merge").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 1400);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    assert.equal(store.getRefund("ref-3")?.item_type, "spoiled");
+  });
 });

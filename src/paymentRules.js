@@ -15,11 +15,25 @@ const TICKET_PRICE_FIELDS = [
   "amount",
   "price",
   "price_minor",
+  "price_cents",
+  "amount_minor",
+  "amount_cents",
+  "refund_cents",
+  "credit_cents",
+  "meal_price_minor",
+  "item_price_minor",
+  "unit_price_minor",
+  "meal_price_cents",
+  "item_price_cents",
+  "unit_price_cents",
   "meal_amount",
   "item_amount",
+  "meal_total",
+  "item_total",
   "line_total",
   "requested_amount",
   "claim_amount",
+  "cost_minor",
 ];
 
 const ORDER_PRICE_FIELDS = [
@@ -28,8 +42,14 @@ const ORDER_PRICE_FIELDS = [
   "unit_price",
   "price",
   "price_minor",
+  "price_cents",
+  "meal_price_minor",
+  "item_price_minor",
+  "unit_price_minor",
   "meal_amount",
   "item_amount",
+  "item_total",
+  "cost_minor",
 ];
 
 const NEGATIVE_PHOTO_PATTERNS = [
@@ -46,12 +66,69 @@ const NEGATIVE_PHOTO_PATTERNS = [
 const EXPLICIT_PHOTO_MARKER_PATTERNS = [
   /https?:\/\/\S+\.(?:jpg|jpeg|png|webp|gif|heic)(?:\?\S*)?/i,
   /https?:\/\/\S*(?:photo|image|img|attachment|evidence|media)\S*/i,
-  /[\[(]\s*(?:photo|image|picture|pic)(?:\s+(?:attached|included|enclosed|uploaded|evidence|sent))?\s*[\])]/i,
-  /\b(?:photo|image|picture|pic)(?:\s+(?:attached|included|link|url|ref|id|evidence))?\s*[:=]\s*\S+/i,
+  /[\[(]\s*(?:photo|image|picture|pic|attachment)(?:\s+(?:attached|included|enclosed|uploaded|evidence|sent|provided))?\s*[\])]/i,
+  /\b(?:photos?|images?|pictures?|pics?|attachments?)(?:\s+(?:attached|included|link|url|ref|id|evidence))?\s*[:=]\s*\S+/i,
   /\b[\w-]+\.(?:jpg|jpeg|png|webp|gif|heic)\b/i,
-  /\b(?:photo|image|picture|pic)\s+(?:is\s+)?(?:attached|included|enclosed|uploaded)\b/i,
+  /\b(?:photo|image|picture|pic)\s+(?:is\s+)?(?:attached|included|enclosed|uploaded|provided|sent|verified)\b/i,
+  /\b(?:photo|image|picture|pic)\s+of\b[^.\n]{0,40}\b(?:is\s+)?(?:attached|included|enclosed|uploaded|provided)\b/i,
+  /\b(?:attached|included|enclosed|uploaded)\s+(?:a\s+|the\s+)?(?:photo|image|picture|pic)\s+of\b/i,
   /\b(?:see|here(?:'s|\s+is))\s+(?:the\s+|a\s+)?(?:attached\s+)?(?:photo|image|picture|pic)\b/i,
   /\battached\s+is\s+(?:the\s+|a\s+)?(?:photo|image|picture|pic)\b/i,
+];
+
+const CLEAR_PHOTO_STATUSES = new Set([
+  "verified",
+  "present",
+  "attached",
+  "provided",
+  "clear",
+  "valid",
+  "received",
+  "ok",
+]);
+
+const PHOTO_TRUTHY_FIELDS = [
+  "has_photo",
+  "photo_attached",
+  "has_attachment",
+  "has_attachments",
+  "has_image",
+  "evidence_attached",
+  "photo_provided",
+  "photo_present",
+  "photo_verified",
+  "with_photo",
+];
+
+const PHOTO_COUNT_FIELDS = [
+  "photo_count",
+  "image_count",
+  "attachment_count",
+  "media_count",
+  "num_photos",
+  "num_attachments",
+];
+
+const PHOTO_STRING_FIELDS = [
+  "photo_url",
+  "image_url",
+  "photo",
+  "evidence_url",
+  "media_url",
+  "attachment_url",
+  "photo_id",
+  "image_id",
+  "photo_ref",
+  "image_ref",
+  "photo_link",
+  "image_link",
+  "evidence_ref",
+  "evidence_id",
+  "photo_file",
+  "image_file",
+  "photo_path",
+  "image_path",
+  "photo_name",
 ];
 
 const NON_CLEAR_PHOTO_STATUSES = new Set([
@@ -91,10 +168,18 @@ function isClearAttachmentEntry(entry) {
   const status = String(entry.status ?? "").trim().toLowerCase();
   if (NON_CLEAR_PHOTO_STATUSES.has(status)) return false;
   const type = String(entry.type ?? entry.kind ?? entry.content_type ?? entry.mime_type ?? "").trim().toLowerCase();
-  if (type && !/^(?:image|photo|img|jpeg|jpg|png|webp|heic)/.test(type)) {
+  const isImageType = /^(?:image|photo|img|jpeg|jpg|png|webp|heic)/.test(type);
+  const isGenericFileType = type === "file" || type === "attachment" || type === "media";
+  if (type && !isImageType && !isGenericFileType) {
     return false;
   }
-  return Boolean(entry.url || entry.id || entry.filename || entry.file || entry.path || entry.ref || entry.name || type);
+  const ref = String(
+    entry.url ?? entry.id ?? entry.filename ?? entry.file ?? entry.path ?? entry.ref ?? entry.name ?? entry.photo ?? entry.image ?? entry.href ?? entry.src ?? entry.uri ?? entry.link ?? "",
+  ).trim();
+  if (isGenericFileType) {
+    return /\.(?:jpg|jpeg|png|webp|gif|heic)(?:\?.*)?$/i.test(ref) || /(?:photo|image|img|evidence)/i.test(ref);
+  }
+  return Boolean(ref || isImageType);
 }
 
 /**
@@ -109,9 +194,16 @@ export function hasClearPhotoEvidence(ticket) {
   const photoStatus = String(ticket.photo_status ?? ticket.evidence_status ?? "").trim().toLowerCase();
   if (NON_CLEAR_PHOTO_STATUSES.has(photoStatus)) return false;
 
-  if (ticket.has_photo === true || ticket.photo_attached === true) return true;
+  if (PHOTO_TRUTHY_FIELDS.some((field) => isTruthyFlag(ticket[field]))) return true;
+  if (CLEAR_PHOTO_STATUSES.has(photoStatus)) return true;
+  if (PHOTO_COUNT_FIELDS.some((field) => {
+    const n = parseMinorUnits(ticket[field]);
+    return n !== null && n > 0;
+  })) {
+    return true;
+  }
 
-  for (const field of ["photo_url", "image_url", "photo", "evidence_url", "media_url", "attachment_url", "photo_id", "image_id"]) {
+  for (const field of PHOTO_STRING_FIELDS) {
     if (typeof ticket[field] === "string") {
       const cleaned = ticket[field].trim().toLowerCase();
       if (cleaned && !PLACEHOLDER_PHOTO_STRINGS.has(cleaned)) return true;
@@ -171,7 +263,7 @@ function itemNameOf(item) {
 }
 
 function itemPriceOf(item) {
-  for (const key of ["price", "unit_price", "amount", "price_minor", "total", "cost"]) {
+  for (const key of ["price", "unit_price", "meal_price", "item_price", "amount", "price_minor", "price_cents", "unit_price_minor", "total", "cost", "cost_minor"]) {
     if (item && item[key] !== undefined && item[key] !== null && item[key] !== "") {
       const parsed = parseMinorUnits(item[key]);
       return parsed !== null && parsed > 0 ? parsed : null;
@@ -264,7 +356,7 @@ export function requiredApprovalChannels({ customerId, amount, isMissingItem = f
 }
 
 const EUR_AMOUNT_RE =
-  /(?:€|\beur\s*)\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\b|\b(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:euros?|eur)\b/gi;
+  /(?:€|\beur\s*)\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\b|\b(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:€|(?:euros?|eur)\b)/gi;
 const MINOR_AMOUNT_RE = /\b(\d{1,9})\s*(?:cents?|pence|minor\s+units?)\b/gi;
 const REFUND_KEYWORD_RE = /\brefund(?:s|ed|ing)?\b/i;
 
@@ -278,13 +370,21 @@ function parseEurMatch(match) {
   return Number.isSafeInteger(total) && total > 0 ? total : null;
 }
 
-const ORDER_TOTAL_BEFORE_RE = /\b(?:order\s+total|total(?:\s+(?:of|was|is))?|paid|spent|order\s+(?:of|was|is)|box\s+(?:of|was|is))\s*:?\s*$/i;
+const ORDER_TOTAL_BEFORE_RE = /\b(?:order\s+total|total(?:\s+(?:of|was|is))?|spent|order\s+(?:of|was|is)|box\s+(?:of|was|is))\s*:?\s*$/i;
+const PAID_BEFORE_RE = /\bpaid\s*:?\s*$/i;
 const ORDER_TOTAL_AFTER_RE = /^\s*(?:order|box|total|delivery|purchase|paid)\b/i;
+const PAID_ORDER_AFTER_RE = /^\s*for\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:whole\s+|entire\s+)?(?:order|box|delivery|purchase)\b/i;
+const PAID_ITEM_AFTER_RE = /^\s*for\s+(?:the\s+|my\s+|this\s+|that\s+|one\s+|a\s+)?(?:missing\s+|spoiled\s+|rotten\s+|mouldy\s+|moldy\s+)?(?:meal|item|dish|soup|salad|risotto|pasta|curry|chicken|salmon|fish|tofu|bowl|pie|lunch|dinner|tray|platter)\b/i;
 
 function isOrderTotalMention(raw, startIndex, endIndex) {
   const before = raw.slice(Math.max(0, startIndex - 28), startIndex);
-  const after = raw.slice(endIndex, Math.min(raw.length, endIndex + 16));
-  return ORDER_TOTAL_BEFORE_RE.test(before) || ORDER_TOTAL_AFTER_RE.test(after);
+  const after = raw.slice(endIndex, Math.min(raw.length, endIndex + 40));
+  if (ORDER_TOTAL_BEFORE_RE.test(before) || ORDER_TOTAL_AFTER_RE.test(after)) return true;
+  if (PAID_BEFORE_RE.test(before)) {
+    if (PAID_ORDER_AFTER_RE.test(after)) return true;
+    return !PAID_ITEM_AFTER_RE.test(after);
+  }
+  return false;
 }
 
 /**
