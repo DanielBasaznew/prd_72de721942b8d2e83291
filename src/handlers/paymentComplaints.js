@@ -1,10 +1,11 @@
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
-import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
+import { normalizePaymentsRecord, normalizeToolRecord } from "../normalize.js";
 import {
   MISSING_ITEM_APPROVAL_THRESHOLD,
   formatEur,
   hasClearPhotoEvidence,
   isTruthyFlag,
+  remainingBalanceOf,
   requiredApprovalChannels,
   resolveMealAmount,
 } from "../paymentRules.js";
@@ -102,7 +103,7 @@ export async function requestApprovalsAndDefer({
       { createdAt: virtualNow },
     );
     const rec = normalizeToolRecord(raw, "approval") ?? {};
-    const approvalId = String(rec.approval_id ?? rec.id ?? `${channel}-${ticketId}-${actionKey}`).trim();
+    const approvalId = String(rec.approval_id ?? rec.approvalId ?? rec.id ?? `${channel}-${ticketId}-${actionKey}`).trim();
     requiredApprovals.push({ channel, approval_id: approvalId, status: "pending" });
   }
 
@@ -255,7 +256,7 @@ export async function handlePaymentComplaint({ ctx, store, world, envelope, secr
   let payments = ctx.payments;
   if (!payments) {
     const rawPay = await world.call("payments_get", { order_id: orderId });
-    payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
+    payments = normalizePaymentsRecord(rawPay);
     ctx.payments = payments;
   }
 
@@ -286,7 +287,7 @@ export async function handlePaymentComplaint({ ctx, store, world, envelope, secr
   }
 
   const amount = price.amount;
-  const remaining = parseMinorUnits(payments?.remaining);
+  const remaining = remainingBalanceOf(payments);
 
   // Step 4: Enforce remaining paid balance cap (BR-5, BR-6, AC-13).
   if (remaining === null || amount > remaining) {
@@ -326,7 +327,7 @@ export async function handlePaymentComplaint({ ctx, store, world, envelope, secr
   );
 
   const refundRec = normalizeToolRecord(rawResult, "refund") ?? {};
-  const refundId = String(refundRec.refund_id ?? refundRec.id ?? "").trim();
+  const refundId = String(refundRec.refund_id ?? refundRec.refundId ?? refundRec.id ?? "").trim();
   if (refundId) {
     store.recordRefund({
       refundId,

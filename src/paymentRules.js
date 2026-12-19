@@ -13,25 +13,45 @@ const TICKET_PRICE_FIELDS = [
   "refund_amount",
   "credit_amount",
   "amount",
+  "price",
+  "price_minor",
+  "meal_amount",
+  "item_amount",
+  "line_total",
+  "requested_amount",
+  "claim_amount",
 ];
 
-const ORDER_PRICE_FIELDS = ["meal_price", "item_price", "unit_price"];
+const ORDER_PRICE_FIELDS = [
+  "meal_price",
+  "item_price",
+  "unit_price",
+  "price",
+  "price_minor",
+  "meal_amount",
+  "item_amount",
+];
 
 const NEGATIVE_PHOTO_PATTERNS = [
-  /\bno\s+(?:photo|picture|pic|image)\b/i,
-  /\bwithout\s+(?:a\s+)?(?:photo|picture|pic|image)\b/i,
+  /\b(?:no|without)\s+(?:a\s+)?(?:clear\s+)?(?:photo|picture|pic|image)(?:\s+attached)?\b/i,
   /\b(?:don'?t|do\s+not|didn'?t|did\s+not|cannot|can'?t)\s+(?:have|take|attach|send|share|upload)\s+(?:a\s+)?(?:photo|picture|pic|image)\b/i,
+  /\bhaven'?t\s+(?:attached|sent|uploaded|taken|shared|got|included)\s+(?:a\s+)?(?:photo|picture|pic|image)\b/i,
   /\bforgot\s+to\s+(?:take|attach|send)\s+(?:a\s+)?(?:photo|picture|pic|image)\b/i,
   /\b(?:will|i'?ll)\s+(?:send|share|attach|upload)\s+(?:a\s+)?(?:photo|picture|pic|image)\s+later\b/i,
+  /\b(?:photo|picture|pic|image)\s+(?:is\s+)?(?:not\s+attached|not\s+provided|not\s+included|not\s+sent)\b/i,
   /\b(?:photo|picture|pic|image)\s+(?:is\s+)?(?:blurry|unclear|unreadable|missing|absent|unavailable|too\s+dark|corrupt)\b/i,
   /\b(?:blurry|unclear|unreadable)\s+(?:photo|picture|pic|image)\b/i,
 ];
 
 const EXPLICIT_PHOTO_MARKER_PATTERNS = [
   /https?:\/\/\S+\.(?:jpg|jpeg|png|webp|gif|heic)(?:\?\S*)?/i,
-  /\[(?:photo|image)\s+attached\]/i,
-  /\b(?:photo|image)(?:\s+attached)?\s*:\s*\S+/i,
+  /https?:\/\/\S*(?:photo|image|img|attachment|evidence|media)\S*/i,
+  /[\[(]\s*(?:photo|image|picture|pic)(?:\s+(?:attached|included|enclosed|uploaded|evidence|sent))?\s*[\])]/i,
+  /\b(?:photo|image|picture|pic)(?:\s+(?:attached|included|link|url|ref|id|evidence))?\s*[:=]\s*\S+/i,
   /\b[\w-]+\.(?:jpg|jpeg|png|webp|gif|heic)\b/i,
+  /\b(?:photo|image|picture|pic)\s+(?:is\s+)?(?:attached|included|enclosed|uploaded)\b/i,
+  /\b(?:see|here(?:'s|\s+is))\s+(?:the\s+|a\s+)?(?:attached\s+)?(?:photo|image|picture|pic)\b/i,
+  /\battached\s+is\s+(?:the\s+|a\s+)?(?:photo|image|picture|pic)\b/i,
 ];
 
 const NON_CLEAR_PHOTO_STATUSES = new Set([
@@ -74,7 +94,7 @@ function isClearAttachmentEntry(entry) {
   if (type && !/^(?:image|photo|img|jpeg|jpg|png|webp|heic)/.test(type)) {
     return false;
   }
-  return Boolean(entry.url || entry.id || entry.filename || entry.name || type);
+  return Boolean(entry.url || entry.id || entry.filename || entry.file || entry.path || entry.ref || entry.name || type);
 }
 
 /**
@@ -91,15 +111,21 @@ export function hasClearPhotoEvidence(ticket) {
 
   if (ticket.has_photo === true || ticket.photo_attached === true) return true;
 
-  for (const field of ["photo_url", "image_url", "photo"]) {
+  for (const field of ["photo_url", "image_url", "photo", "evidence_url", "media_url", "attachment_url", "photo_id", "image_id"]) {
     if (typeof ticket[field] === "string") {
       const cleaned = ticket[field].trim().toLowerCase();
       if (cleaned && !PLACEHOLDER_PHOTO_STRINGS.has(cleaned)) return true;
     }
   }
 
-  for (const field of ["attachments", "photos", "images"]) {
+  for (const field of ["attachments", "photos", "images", "media", "evidence"]) {
     if (Array.isArray(ticket[field]) && ticket[field].some(isClearAttachmentEntry)) {
+      return true;
+    }
+  }
+
+  for (const field of ["attachment", "evidence"]) {
+    if (ticket[field] && typeof ticket[field] === "object" && !Array.isArray(ticket[field]) && isClearAttachmentEntry(ticket[field])) {
       return true;
     }
   }
@@ -108,6 +134,21 @@ export function hasClearPhotoEvidence(ticket) {
   if (!text) return false;
   if (NEGATIVE_PHOTO_PATTERNS.some((re) => re.test(text))) return false;
   return EXPLICIT_PHOTO_MARKER_PATTERNS.some((re) => re.test(text));
+}
+
+export function remainingBalanceOf(payments) {
+  if (!payments || typeof payments !== "object") return null;
+  for (const key of ["remaining", "remaining_amount", "remaining_minor", "balance_remaining", "available"]) {
+    const parsed = parseMinorUnits(payments[key]);
+    if (parsed !== null) return parsed;
+  }
+  const paid = parseMinorUnits(payments.paid);
+  if (paid !== null) {
+    const refunded = parseMinorUnits(payments.refunded) ?? 0;
+    const credited = parseMinorUnits(payments.credited) ?? 0;
+    return Math.max(0, paid - refunded - credited);
+  }
+  return null;
 }
 
 function collectDirectAmounts(record, fields) {
@@ -130,7 +171,7 @@ function itemNameOf(item) {
 }
 
 function itemPriceOf(item) {
-  for (const key of ["price", "unit_price", "amount", "price_minor"]) {
+  for (const key of ["price", "unit_price", "amount", "price_minor", "total", "cost"]) {
     if (item && item[key] !== undefined && item[key] !== null && item[key] !== "") {
       const parsed = parseMinorUnits(item[key]);
       return parsed !== null && parsed > 0 ? parsed : null;
@@ -140,7 +181,7 @@ function itemPriceOf(item) {
 }
 
 function resolveFromOrderItems(ticket, order) {
-  const lists = [order?.items, order?.line_items, order?.meals];
+  const lists = [order?.items, order?.line_items, order?.meals, order?.lines];
   const items = lists.find((list) => Array.isArray(list) && list.length > 0);
   if (!items) return null;
 
@@ -192,6 +233,9 @@ export function resolveMealAmount({ ticket, order }) {
   const fromItems = resolveFromOrderItems(ticket, order);
   if (fromItems) return fromItems;
 
+  const fromText = extractMealAmountFromText(ticket?.text);
+  if (fromText) return fromText;
+
   return { amount: null, reason: "indeterminate_price" };
 }
 
@@ -232,6 +276,43 @@ function parseEurMatch(match) {
   const cents = centsRaw === "" ? 0 : Number(centsRaw.padEnd(2, "0"));
   const total = euros * 100 + cents;
   return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+const ORDER_TOTAL_BEFORE_RE = /\b(?:order\s+total|total(?:\s+(?:of|was|is))?|paid|spent|order\s+(?:of|was|is)|box\s+(?:of|was|is))\s*:?\s*$/i;
+const ORDER_TOTAL_AFTER_RE = /^\s*(?:order|box|total|delivery|purchase|paid)\b/i;
+
+function isOrderTotalMention(raw, startIndex, endIndex) {
+  const before = raw.slice(Math.max(0, startIndex - 28), startIndex);
+  const after = raw.slice(endIndex, Math.min(raw.length, endIndex + 16));
+  return ORDER_TOTAL_BEFORE_RE.test(before) || ORDER_TOTAL_AFTER_RE.test(after);
+}
+
+/**
+ * Extracts a single unambiguous meal/item price (EUR minor units) from ticket text.
+ * Ignores mentions clearly labeled as the overall order total (BR-13, BR-20, AC-22).
+ */
+export function extractMealAmountFromText(text) {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return null;
+  const values = [];
+  for (const match of raw.matchAll(EUR_AMOUNT_RE)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (isOrderTotalMention(raw, start, end)) continue;
+    const val = parseEurMatch(match);
+    if (val !== null) values.push(val);
+  }
+  for (const match of raw.matchAll(MINOR_AMOUNT_RE)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (isOrderTotalMention(raw, start, end)) continue;
+    const val = parseMinorUnits(match[1]);
+    if (val !== null && val > 0) values.push(val);
+  }
+  const unique = [...new Set(values)];
+  if (unique.length === 0) return null;
+  if (unique.length > 1) return { amount: null, reason: "conflicting_amounts" };
+  return { amount: unique[0], reason: null, source: "ticket_text" };
 }
 
 /**

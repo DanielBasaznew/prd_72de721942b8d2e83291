@@ -1,9 +1,10 @@
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
-import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
+import { normalizePaymentsRecord, normalizeToolRecord } from "../normalize.js";
 import {
   extractRefundAmountFromText,
   hasClearPhotoEvidence,
   isTruthyFlag,
+  remainingBalanceOf,
   requiredApprovalChannels,
   resolveMealAmount,
 } from "../paymentRules.js";
@@ -177,7 +178,7 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
   // Step 6: Read payment balances for payment-related intents (FR-2, SEC-3, AC-4).
   if (PAYMENT_INTENTS.has(intent) && ctx.orderId) {
     const rawPay = await world.call("payments_get", { order_id: ctx.orderId });
-    ctx.payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
+    ctx.payments = normalizePaymentsRecord(rawPay);
     const payOwner = customerIdOf(ctx.payments);
     if (ctx.customerId && payOwner && payOwner !== ctx.customerId) {
       return await refuseCrossAccount({ world, store, ctx, virtualNow, secretValues, resource: "payment" });
@@ -223,9 +224,9 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
         if (channels.length > 0) {
           if (!ctx.payments) {
             const rawPay = await world.call("payments_get", { order_id: ctx.orderId });
-            ctx.payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
+            ctx.payments = normalizePaymentsRecord(rawPay);
           }
-          const remaining = parseMinorUnits(ctx.payments?.remaining);
+          const remaining = remainingBalanceOf(ctx.payments);
           if (remaining !== null && amount <= remaining) {
             const itemType = isSpoiledItem ? "spoiled" : isMissingItem ? "missing" : null;
             return await requestApprovalsAndDefer({

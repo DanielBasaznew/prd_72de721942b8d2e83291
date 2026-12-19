@@ -1,7 +1,7 @@
 import { evaluateCutoff, normalizeDayName, toZonedParts } from "../clock.js";
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
-import { normalizeToolRecord, parseMinorUnits } from "../normalize.js";
-import { MISSING_ITEM_APPROVAL_THRESHOLD, formatEur } from "../paymentRules.js";
+import { normalizePaymentsRecord, normalizeToolRecord, parseMinorUnits, stripChannelHash } from "../normalize.js";
+import { MISSING_ITEM_APPROVAL_THRESHOLD, formatEur, remainingBalanceOf } from "../paymentRules.js";
 import { deriveIdempotencyKey } from "../worldClient.js";
 import {
   parseCutoffsResponse,
@@ -16,6 +16,27 @@ const BOX_CHANGE_TOOLS = new Set([
   "subscription_cancel",
   "subscription_swap",
 ]);
+
+const intentLocks = new Map();
+
+async function withIntentLock(intentId, fn) {
+  const prev = intentLocks.get(intentId) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  intentLocks.set(intentId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (intentLocks.get(intentId) === chained) {
+      intentLocks.delete(intentId);
+    }
+  }
+}
 
 const TOOL_ARG_KEYS = {
   payments_refund: ["order_id", "amount", "reason"],
@@ -98,6 +119,16 @@ function completionMessage(
   return "Hi there,\n\nGood news — your request has been approved and completed.";
 }
 
+function extractApprovalDecision(checked) {
+  const candidates = [checked?.decision, checked?.status, checked?.state, checked?.approval_status]
+    .map((v) => String(v ?? "").trim().toLowerCase())
+    .filter(Boolean);
+  if (candidates.includes("rejected")) return "rejected";
+  if (candidates.includes("approved")) return "approved";
+  if (candidates.includes("pending")) return "pending";
+  return candidates[0] ?? "";
+}
+
 async function resolveApprovalDeliveryDay({ world, intent, toolArgs, timeZone }) {
   const stored = normalizeDayName(intent.params?.delivery_day);
   if (stored) return stored;
@@ -157,11 +188,42 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     };
   }
 
+  return withIntentLock(approval.intent_id, () =>
+    processApprovalDecision({ approvalId, payloadDecision, decidedBy, approval, store, world, virtualNow, secretValues }),
+  );
+}
+
+async function processApprovalDecision({
+  approvalId,
+  payloadDecision,
+  decidedBy,
+  approval,
+  store,
+  world,
+  virtualNow,
+  secretValues,
+}) {
+  const refreshedApproval = store.getApproval(approvalId);
+  if (
+    refreshedApproval &&
+    (refreshedApproval.status === "approved" || refreshedApproval.status === "rejected") &&
+    refreshedApproval.response
+  ) {
+    return refreshedApproval.response;
+  }
+  const intent = store.getPendingIntent(approval.intent_id);
+  if (!intent) {
+    return {
+      status: "rejected",
+      summary: `No pending intent found for approval '${approvalId}'; no action executed (FR-7, BR-17, WF-5).`,
+    };
+  }
+
   // Reconcile status with teamchat_get_approval when available (WF-5, SEC-4).
   let effectiveDecision = payloadDecision;
   const rawCheck = await world.call("teamchat_get_approval", { approval_id: approvalId });
   const checked = normalizeToolRecord(rawCheck, "approval") ?? {};
-  const reconciled = String(checked.status ?? checked.decision ?? "").trim().toLowerCase();
+  const reconciled = extractApprovalDecision(checked);
   if (reconciled === "rejected") {
     effectiveDecision = "rejected";
   } else if (reconciled === "pending" && payloadDecision === "approved") {
@@ -172,11 +234,14 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     return response;
   }
 
+  // Re-read intent after await so concurrent approval.decided deliveries do not clobber each other.
+  const latestIntent = store.getPendingIntent(approval.intent_id) ?? intent;
+
   // If the intent was already terminally executed or declined, record this decision without repeating actions or replies.
-  if (intent.status === "executed" || intent.status === "declined") {
+  if (latestIntent.status === "executed" || latestIntent.status === "declined") {
     const response = {
       status: "handled",
-      summary: `Intent ${intent.intent_id} was already ${intent.status}; recorded approval ${approvalId} (${effectiveDecision}) with no repeated action (FR-7, NFR-1, BR-17, WF-5).`,
+      summary: `Intent ${latestIntent.intent_id} was already ${latestIntent.status}; recorded approval ${approvalId} (${effectiveDecision}) with no repeated action (FR-7, NFR-1, BR-17, WF-5).`,
     };
     store.saveApproval({
       approvalId,
@@ -189,13 +254,56 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     return response;
   }
 
-  const updatedChecklist = (intent.required_approvals ?? []).map((entry) =>
+  let updatedChecklist = (latestIntent.required_approvals ?? []).map((entry) =>
     entry.approval_id === approvalId
       ? { ...entry, status: effectiveDecision, decided_by: decidedBy }
       : entry,
   );
-  const itemType = classifyIntentItemType(intent);
-  const gateRules = approvalGateRules(intent, itemType, updatedChecklist);
+  // Reconcile any other still-pending approvals in case they were decided out-of-band.
+  const otherDecisions = new Map();
+  if (effectiveDecision === "approved") {
+    for (const entry of updatedChecklist) {
+      if (entry.approval_id !== approvalId && entry.status !== "approved" && entry.status !== "rejected") {
+        const otherRaw = await world.call("teamchat_get_approval", { approval_id: entry.approval_id });
+        const otherRec = normalizeToolRecord(otherRaw, "approval") ?? {};
+        const otherDecision = extractApprovalDecision(otherRec);
+        if (otherDecision === "approved" || otherDecision === "rejected") {
+          otherDecisions.set(entry.approval_id, otherDecision);
+          store.saveApproval({
+            approvalId: entry.approval_id,
+            status: otherDecision,
+            decision: otherDecision,
+            updatedAt: virtualNow,
+          });
+        }
+      }
+    }
+  }
+  const currentIntent = store.getPendingIntent(approval.intent_id) ?? latestIntent;
+  if (currentIntent.status === "executed" || currentIntent.status === "declined") {
+    const response = {
+      status: "handled",
+      summary: `Intent ${currentIntent.intent_id} was already ${currentIntent.status}; recorded approval ${approvalId} (${effectiveDecision}) with no repeated action (FR-7, NFR-1, BR-17, WF-5).`,
+    };
+    store.saveApproval({
+      approvalId,
+      status: effectiveDecision,
+      decision: effectiveDecision,
+      decidedBy,
+      response,
+      updatedAt: virtualNow,
+    });
+    return response;
+  }
+  updatedChecklist = (currentIntent.required_approvals ?? []).map((entry) => {
+    if (entry.approval_id === approvalId) {
+      return { ...entry, status: effectiveDecision, decided_by: decidedBy };
+    }
+    const otherDecision = otherDecisions.get(entry.approval_id);
+    return otherDecision ? { ...entry, status: otherDecision } : entry;
+  });
+  const itemType = classifyIntentItemType(currentIntent);
+  const gateRules = approvalGateRules(currentIntent, itemType, updatedChecklist);
 
   // Any rejection declines the entire intent with zero mutations (BR-10, BR-12, BR-16, BR-17, AC-18, AC-20).
   if (effectiveDecision === "rejected" || updatedChecklist.some((a) => a.status === "rejected")) {
@@ -264,7 +372,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
     tool === "payments_refund" &&
     itemType === "missing" &&
     parseMinorUnits(toolArgs.amount) > MISSING_ITEM_APPROVAL_THRESHOLD &&
-    !updatedChecklist.some((a) => a.channel === "accounts")
+    !updatedChecklist.some((a) => stripChannelHash(a.channel) === "accounts")
   ) {
     const subject = toolArgs.order_id || intent.order_id || intent.ticket_id;
     const rawApr = await world.call(
@@ -343,8 +451,8 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
   // Re-check payments_get.remaining before moving money (WF-5, BR-5, AC-16).
   if (tool === "payments_refund" || tool === "payments_issue_credit") {
     const rawPay = await world.call("payments_get", { order_id: toolArgs.order_id });
-    const payments = normalizeToolRecord(rawPay, "payment") ?? normalizeToolRecord(rawPay, "payments");
-    const remaining = parseMinorUnits(payments?.remaining);
+    const payments = normalizePaymentsRecord(rawPay);
+    const remaining = remainingBalanceOf(payments);
     if (remaining === null || toolArgs.amount > remaining) {
       await world.call(
         "teamchat_post",
@@ -452,7 +560,7 @@ export async function handleApprovalDecided({ envelope, store, world, config }) 
 
   if (tool === "payments_refund") {
     const refundRec = normalizeToolRecord(actionResult, "refund") ?? {};
-    const refundId = String(refundRec.refund_id ?? refundRec.id ?? "").trim();
+    const refundId = String(refundRec.refund_id ?? refundRec.refundId ?? refundRec.id ?? "").trim();
     if (refundId) {
       store.recordRefund({
         refundId,

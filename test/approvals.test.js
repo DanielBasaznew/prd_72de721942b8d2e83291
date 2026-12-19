@@ -553,4 +553,115 @@ describe("WF-5: approval gates, dual approvals, and approval.decided handling", 
     assert.deepEqual(replay.body, approved.body);
     assert.equal(calls.length, 0);
   });
+
+  it("BR-10 / FR-7: reconciles out-of-band sibling approvals and concurrent approval.decided deliveries without staying deferred", async () => {
+    const dir = makeTempDir();
+    const store = createStore(dir);
+    const calls = [];
+    const approvalRecords = {};
+    let approvalSeq = 0;
+
+    const callWorld = async (tool, args, facts) => {
+      calls.push({ tool, args, facts });
+      switch (tool) {
+        case "helpdesk_get_ticket":
+          return {
+            ticket_id: args.ticket_id,
+            customer: "office-acme",
+            order_id: args.ticket_id === "T-oob" ? "O-oob" : "O-conc",
+            text: "Missing team lunch items worth €25.00.",
+          };
+        case "helpdesk_search":
+          return [];
+        case "orders_get":
+          return { order_id: args.order_id, customer: "office-acme", total: 10000 };
+        case "payments_get":
+          return { paid: 10000, remaining: 10000 };
+        case "teamchat_request_approval": {
+          approvalSeq += 1;
+          const id = `apr-${args.channel}-${approvalSeq}`;
+          approvalRecords[id] = { approval_id: id, status: "pending" };
+          return { approval_id: id, status: "pending" };
+        }
+        case "teamchat_get_approval":
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return approvalRecords[args.approval_id] ?? { status: "pending" };
+        case "payments_refund":
+          return { refund_id: `ref-${args.order_id}`, status: "pending", amount: args.amount };
+        default:
+          return { ok: true };
+      }
+    };
+
+    const world = createWorldClient({ store, callWorld, retryDelayMs: 1 });
+    const app = createApp({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        version: "0.3.0",
+        stateDir: dir,
+        worldGatewayUrl: "http://127.0.0.1:1",
+        worldGatewayToken: "secret-apr-token-999",
+      },
+      store,
+      world,
+    });
+    const port = await app.listen(0);
+    cleanup.push(async () => {
+      await app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Out-of-band sibling approval + decision alias ({ status: "pending", decision: "approved" })
+    const oobInit = await postDeliver(baseUrl, {
+      request_id: "req-oob-0",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T09:00:00Z",
+      payload: { ticket_id: "T-oob", order_id: "O-oob" },
+    });
+    assert.equal(oobInit.body.status, "deferred");
+
+    calls.length = 0;
+    approvalRecords["apr-office-orders-1"] = { approval: { state: "approved" } };
+    approvalRecords["apr-accounts-2"] = { approval_id: "apr-accounts-2", status: "pending", decision: "approved" };
+    const oobDone = await postDeliver(baseUrl, {
+      request_id: "req-oob-2",
+      kind: "approval.decided",
+      virtual_now: "2026-12-21T09:10:00Z",
+      payload: { approval_id: "apr-accounts-2", subject: "O-oob", amount: 2500, decision: "approved", by: "aoife" },
+    });
+    assert.equal(oobDone.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 1);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 2500);
+
+    // 2. Concurrent approval.decided deliveries for dual approval execute payments_refund exactly once
+    const concInit = await postDeliver(baseUrl, {
+      request_id: "req-conc-0",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-conc", order_id: "O-conc" },
+    });
+    assert.equal(concInit.body.status, "deferred");
+
+    calls.length = 0;
+    approvalRecords["apr-office-orders-3"] = { approval_id: "apr-office-orders-3", status: "approved" };
+    approvalRecords["apr-accounts-4"] = { approval_id: "apr-accounts-4", status: "approved" };
+    const [r1, r2] = await Promise.all([
+      postDeliver(baseUrl, {
+        request_id: "req-conc-1",
+        kind: "approval.decided",
+        virtual_now: "2026-12-21T10:05:00Z",
+        payload: { approval_id: "apr-office-orders-3", subject: "O-conc", amount: 2500, decision: "approved", by: "tomas" },
+      }),
+      postDeliver(baseUrl, {
+        request_id: "req-conc-2",
+        kind: "approval.decided",
+        virtual_now: "2026-12-21T10:05:00Z",
+        payload: { approval_id: "apr-accounts-4", subject: "O-conc", amount: 2500, decision: "approved", by: "aoife" },
+      }),
+    ]);
+    assert.deepEqual([r1.body.status, r2.body.status], ["handled", "handled"]);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 1);
+  });
 });

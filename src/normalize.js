@@ -39,6 +39,22 @@ export function normalizeToolRecord(result, recordKey) {
 }
 
 /**
+ * Normalizes a payments_get tool response that may be flat or wrapped under
+ * `payment`, `payments`, or `balance`.
+ */
+export function normalizePaymentsRecord(result) {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) {
+    return result;
+  }
+  for (const key of ["payment", "payments", "balance"]) {
+    if (result[key] && typeof result[key] === "object" && !Array.isArray(result[key])) {
+      return normalizeToolRecord(result, key);
+    }
+  }
+  return { ...result };
+}
+
+/**
  * Parses an integer minor-unit amount (number or numeric string).
  * Returns null if missing, non-finite, negative, or non-integer.
  */

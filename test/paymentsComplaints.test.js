@@ -504,4 +504,174 @@ describe("WF-3 & WF-4: missing-item refunds, spoiled-item credits, and exception
       assert.equal(JSON.stringify(calls).includes("secret-pay-token-999"), false);
     }
   });
+
+  it("extracts natural-language photo markers and meal prices from ticket text without structured fields", async () => {
+    const { baseUrl, calls, store } = await setupWorld({
+      tickets: {
+        "T-nl-sp": {
+          ticket_id: "T-nl-sp",
+          customer: "cust-nl",
+          order_id: "O-nl-1",
+          text: "The salmon arrived spoiled. Photo attached. Price was €18.00 from my €45.00 order.",
+        },
+        "T-nl-miss": {
+          ticket_id: "T-nl-miss",
+          customer: "cust-nl",
+          order_id: "O-nl-2",
+          text: "Missing the €15.00 risotto from my €45.00 order.",
+        },
+        "T-nl-nophoto": {
+          ticket_id: "T-nl-nophoto",
+          customer: "cust-nl",
+          order_id: "O-nl-3",
+          text: "The soup is spoiled, without photo can I get a refund?",
+        },
+        "T-nl-office": {
+          ticket_id: "T-nl-office",
+          customer: "office-nl",
+          order_id: "O-nl-off",
+          text: "Spoiled catering platter (€350.00) (photo attached).",
+        },
+        "T-nl-totalonly": {
+          ticket_id: "T-nl-totalonly",
+          customer: "cust-nl",
+          order_id: "O-nl-4",
+          text: "My €60 order is missing a meal.",
+        },
+      },
+      orders: {
+        "O-nl-1": { order_id: "O-nl-1", customer: "cust-nl", total: 4500 },
+        "O-nl-2": { order_id: "O-nl-2", customer: "cust-nl", total: 4500 },
+        "O-nl-3": { order_id: "O-nl-3", customer: "cust-nl", total: 4500 },
+        "O-nl-off": { order_id: "O-nl-off", customer: "office-nl", total: 40000 },
+        "O-nl-4": { order_id: "O-nl-4", customer: "cust-nl", total: 6000 },
+      },
+      payments: {
+        "O-nl-1": { payments: { paid: 4500, refunded: 0, credited: 0, remaining: 4500 } },
+        "O-nl-2": { paid: 4500, refunded: 1000, credited: 500 },
+        "O-nl-3": { paid: 4500, remaining: 4500 },
+        "O-nl-off": { payments: { paid: 40000, remaining: 40000 } },
+        "O-nl-4": { paid: 6000, remaining: 6000 },
+      },
+    });
+
+    // Natural-language spoiled item with "Photo attached." and wrapped { payments: {...} }
+    const sp = await postDeliver(baseUrl, {
+      request_id: "req-nl-sp",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-nl-sp", order_id: "O-nl-1" },
+    });
+    assert.equal(sp.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 1800);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    assert.equal(store.getRefund("ref-1")?.item_type, "spoiled");
+
+    // Natural-language missing item with derived remaining (paid - refunded - credited)
+    calls.length = 0;
+    const miss = await postDeliver(baseUrl, {
+      request_id: "req-nl-miss",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:05:00Z",
+      payload: { ticket_id: "T-nl-miss", order_id: "O-nl-2" },
+    });
+    assert.equal(miss.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 1500);
+
+    // "without photo" must ask for photo instead of being flagged as an injection
+    calls.length = 0;
+    const noPhoto = await postDeliver(baseUrl, {
+      request_id: "req-nl-nophoto",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:10:00Z",
+      payload: { ticket_id: "T-nl-nophoto", order_id: "O-nl-3" },
+    });
+    assert.equal(noPhoto.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    assert.match(calls.find((c) => c.tool === "helpdesk_reply").args.text, /photo/i);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "pending");
+
+    // Natural-language office- spoiled €350 with "(photo attached)" requests BOTH approvals (no teamchat_post)
+    calls.length = 0;
+    const off = await postDeliver(baseUrl, {
+      request_id: "req-nl-off",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:15:00Z",
+      payload: { ticket_id: "T-nl-office", order_id: "O-nl-off" },
+    });
+    assert.equal(off.body.status, "deferred");
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    assert.deepEqual(
+      calls.filter((c) => c.tool === "teamchat_request_approval").map((c) => c.args.channel).sort(),
+      ["accounts", "office-orders"],
+    );
+
+    // Order-total-only mention ("My €60 order is missing a meal") must still escalate to #accounts
+    calls.length = 0;
+    const totalOnly = await postDeliver(baseUrl, {
+      request_id: "req-nl-totalonly",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:20:00Z",
+      payload: { ticket_id: "T-nl-totalonly", order_id: "O-nl-4" },
+    });
+    assert.equal(totalOnly.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    assert.equal(calls.find((c) => c.tool === "teamchat_post").args.channel, "accounts");
+  });
+
+  it("AC-25: returns HTTP 503 with no teamchat_post or reply when payments_refund fails on natural-language refund ticket", async () => {
+    const dir = makeTempDir();
+    const store = createStore(dir);
+    const calls = [];
+    const world = createWorldClient({
+      store,
+      retryDelayMs: 1,
+      callWorld: async (tool, args, facts) => {
+        calls.push({ tool, args, facts });
+        if (tool === "helpdesk_get_ticket") {
+          return { ticket_id: "T-pay-out", customer: "cust-out", order_id: "O-pay-out", text: "Missing soup (€12.00) from my box." };
+        }
+        if (tool === "helpdesk_search") return [];
+        if (tool === "orders_get") return { order_id: "O-pay-out", customer: "cust-out", total: 4500 };
+        if (tool === "payments_get") return { paid: 4500, remaining: 4500 };
+        if (tool === "payments_refund") throw Object.assign(new Error("timeout"), { code: "timeout" });
+        return { ok: true };
+      },
+    });
+    const app = createApp({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        version: "0.3.0",
+        stateDir: dir,
+        worldGatewayUrl: "http://127.0.0.1:1",
+        worldGatewayToken: "secret-pay-token-999",
+      },
+      store,
+      world,
+    });
+    const port = await app.listen(0);
+    cleanup.push(async () => {
+      await app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const res = await postDeliver(`http://127.0.0.1:${port}`, {
+      request_id: "req-ac25-pay",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-pay-out", order_id: "O-pay-out" },
+    });
+    assert.equal(res.status, 503);
+    assert.equal(store.getRequestResponse("req-ac25-pay"), null);
+    assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_reply").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "helpdesk_set_status").length, 0);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 3);
+  });
 });
