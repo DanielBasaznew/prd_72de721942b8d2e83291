@@ -1,6 +1,7 @@
 import { sendCustomerReply, setTicketStatus } from "../messaging.js";
 import { normalizeToolRecord } from "../normalize.js";
 import { handleBoxChange } from "./boxChanges.js";
+import { handlePaymentComplaint } from "./paymentComplaints.js";
 import {
   customerIdOf,
   fetchTicketContext,
@@ -258,37 +259,13 @@ export async function handleTicketCreated({ envelope, store, world, config }) {
     return await handleBoxChange({ ctx, store, world, envelope, secretValues });
   }
 
-  // Step 11: Payment complaints (WF-3/WF-4 implemented in Issue #3): hand off safely without moving money.
-  await world.call(
-    "teamchat_post",
-    {
-      channel: "accounts",
-      text: `Review needed for ${intent.replaceAll("_", " ")} ticket ${ticketId} (order ${ctx.orderId || "unknown"}).`,
-    },
-    ["escalate", ticketId, intent],
-    { createdAt: virtualNow },
-  );
-  await sendCustomerReply({
-    world,
-    ticket: ctx.ticket,
-    ticketId,
-    secretValues,
-    createdAt: virtualNow,
-    facts: ["reply", ticketId, "payment_review"],
-    text: "Hi there,\n\nThanks for letting us know. Our accounts team is reviewing this for you and will follow up shortly.",
-  });
-  await setTicketStatus({
-    world,
-    ticket: ctx.ticket,
-    ticketId,
-    outcome: "pending_review",
-    facts: ["status", ticketId, "pending"],
-    createdAt: virtualNow,
-  });
-  const response = {
-    status: "handled",
-    summary: `Intake completed for ${intent} ticket ${ticketId} including payments_get read; escalated to #accounts for review with no money moved (FR-2, FR-13, BR-14, BR-15, WF-1).`,
+  // Step 11: WF-3 missing-item refunds and WF-4 spoiled-item store credits.
+  if (PAYMENT_INTENTS.has(intent)) {
+    return await handlePaymentComplaint({ ctx, store, world, envelope, secretValues });
+  }
+
+  return {
+    status: "rejected",
+    summary: `Unhandled intent '${intent}' on ticket ${ticketId}; no action taken (FR-1, WF-1).`,
   };
-  store.saveTicket({ ticketId, orderId: ctx.orderId || null, customerId: ctx.customerId || null, status: "pending_review", handled: true, intent, response, updatedAt: virtualNow });
-  return response;
 }

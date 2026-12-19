@@ -1,0 +1,356 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+import { hasClearPhotoEvidence, resolveMealAmount } from "../src/paymentRules.js";
+import { createApp } from "../src/server.js";
+import { createStore } from "../src/store.js";
+import { createWorldClient } from "../src/worldClient.js";
+
+function makeTempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "larkspur-pay-"));
+}
+
+async function postDeliver(baseUrl, body) {
+  const res = await fetch(`${baseUrl}/deliver`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+describe("WF-3 & WF-4: missing-item refunds, spoiled-item credits, and exception guards", () => {
+  const cleanup = [];
+  after(async () => {
+    for (const fn of cleanup.reverse()) await fn();
+  });
+
+  async function setupWorld(fixtures = {}) {
+    const dir = makeTempDir();
+    const store = createStore(dir);
+    const calls = [];
+    const tickets = fixtures.tickets ?? {};
+    const orders = fixtures.orders ?? {};
+    const payments = fixtures.payments ?? {};
+    let approvalSeq = 0;
+    let refundSeq = 0;
+
+    const callWorld = async (tool, args, facts) => {
+      calls.push({ tool, args, facts });
+      switch (tool) {
+        case "helpdesk_get_ticket":
+          return tickets[args.ticket_id];
+        case "helpdesk_search": {
+          const ids = Object.values(tickets)
+            .map((t) => t.ticket ?? t)
+            .filter((t) => t.order_id === args.query || t.customer === args.query)
+            .map((t) => t.ticket_id);
+          return fixtures.wrapped ? { ticket_ids: ids } : ids;
+        }
+        case "orders_get":
+          return orders[args.order_id];
+        case "payments_get":
+          return payments[args.order_id] ?? { paid: 4500, refunded: 0, credited: 0, remaining: 4500 };
+        case "payments_refund":
+          refundSeq += 1;
+          return { refund_id: `ref-${refundSeq}`, status: "pending", amount: args.amount };
+        case "payments_issue_credit":
+          return { credit_id: "cred-1", status: "issued", amount: args.amount };
+        case "teamchat_request_approval":
+          approvalSeq += 1;
+          return { approval_id: `apr-${args.channel}-${approvalSeq}`, status: "pending" };
+        default:
+          return { ok: true };
+      }
+    };
+
+    const world = createWorldClient({ store, callWorld, retryDelayMs: 1 });
+    const app = createApp({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        version: "0.3.0",
+        stateDir: dir,
+        worldGatewayUrl: "http://127.0.0.1:1",
+        worldGatewayToken: "secret-pay-token-999",
+      },
+      store,
+      world,
+    });
+    const port = await app.listen(0);
+    cleanup.push(async () => {
+      await app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    return { baseUrl: `http://127.0.0.1:${port}`, store, calls };
+  }
+
+  it("AC-10: refunds missing meal (< 30000) directly, records pending refund, replies warmly, and solves", async () => {
+    const { baseUrl, calls, store } = await setupWorld({
+      wrapped: true,
+      tickets: {
+        "T-m1": {
+          ticket: { ticket_id: "T-m1", customer: "cust-1", order_id: "O-m1", meal_price: "1500" },
+          text: "The salmon bowl wasn't in the box",
+        },
+      },
+      orders: {
+        "O-m1": { order: { order_id: "O-m1", customer: "cust-1", total: "4500", final_sale: false, gift_card: false } },
+      },
+      payments: { "O-m1": { payment: { paid: 4500, refunded: 0, credited: 0, remaining: "4500" } } },
+    });
+
+    const res = await postDeliver(baseUrl, {
+      request_id: "req-ac10",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-m1", order_id: "O-m1" },
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.status, "handled");
+    assert.match(res.body.summary, /FR-5/);
+    assert.match(res.body.summary, /BR-5/);
+    assert.match(res.body.summary, /BR-11/);
+
+    const refundCall = calls.find((c) => c.tool === "payments_refund");
+    assert.ok(refundCall);
+    assert.equal(refundCall.args.amount, 1500);
+    assert.equal(refundCall.args.order_id, "O-m1");
+    assert.ok(Array.isArray(refundCall.facts) && refundCall.facts.length > 0);
+    assert.equal(calls.filter((c) => c.tool === "teamchat_request_approval").length, 0);
+
+    const reply = calls.find((c) => c.tool === "helpdesk_reply").args.text;
+    assert.match(reply, /€15\.00/);
+    assert.ok(reply.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+    assert.equal(store.getRefund("ref-1")?.status, "pending");
+    assert.equal(store.getRefund("ref-1")?.amount, 1500);
+  });
+
+  it("AC-15: executes 29999 minor units (€299.99) refund directly without #accounts approval", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-29999": { ticket_id: "T-29999", customer: "cust-2", order_id: "O-29999", text: "Missing items from order", meal_price: 29999 },
+      },
+      orders: { "O-29999": { order_id: "O-29999", customer: "cust-2", total: 35000 } },
+      payments: { "O-29999": { paid: 35000, refunded: 0, credited: 0, remaining: 35000 } },
+    });
+
+    const res = await postDeliver(baseUrl, {
+      request_id: "req-ac15",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-29999", order_id: "O-29999" },
+    });
+    assert.equal(res.body.status, "handled");
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 1);
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 29999);
+    assert.equal(calls.filter((c) => c.tool === "teamchat_request_approval").length, 0);
+  });
+
+  it("AC-11: blocks refund exceeding remaining balance, escalates to accounts, hides internal details", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-over": { ticket_id: "T-over", customer: "cust-3", order_id: "O-over", text: "You forgot my main meal", meal_price: 2500 },
+      },
+      orders: { "O-over": { order_id: "O-over", customer: "cust-3", total: 4500 } },
+      payments: { "O-over": { paid: 4500, refunded: 3000, credited: 0, remaining: 1500 } },
+    });
+
+    const res = await postDeliver(baseUrl, {
+      request_id: "req-ac11",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-over", order_id: "O-over" },
+    });
+
+    assert.equal(res.body.status, "handled");
+    assert.match(res.body.summary, /BR-5/);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    const post = calls.find((c) => c.tool === "teamchat_post");
+    assert.equal(post.args.channel, "accounts");
+    const reply = calls.find((c) => c.tool === "helpdesk_reply").args.text;
+    assert.equal(reply.includes("exceeds_remaining"), false);
+    assert.equal(reply.includes("payments_get"), false);
+    assert.equal(reply.includes("1500"), false);
+    assert.ok(reply.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "pending");
+  });
+
+  it("AC-12: spoiled item without photo or with ambiguous photo moves no money and asks for photo", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-np": { ticket_id: "T-np", customer: "cust-4", order_id: "O-np", text: "My soup arrived mouldy and sour", meal_price: 1800 },
+        "T-amb": { ticket_id: "T-amb", customer: "cust-4", order_id: "O-amb", text: "My salad has gone off, the photo is blurry", meal_price: 1800 },
+      },
+      orders: {
+        "O-np": { order_id: "O-np", customer: "cust-4", total: 4500 },
+        "O-amb": { order_id: "O-amb", customer: "cust-4", total: 4500 },
+      },
+      payments: {
+        "O-np": { paid: 4500, remaining: 4500 },
+        "O-amb": { paid: 4500, remaining: 4500 },
+      },
+    });
+
+    for (const [reqId, ticketId, orderId] of [["req-ac12-1", "T-np", "O-np"], ["req-ac12-2", "T-amb", "O-amb"]]) {
+      calls.length = 0;
+      const res = await postDeliver(baseUrl, {
+        request_id: reqId,
+        kind: "ticket.created",
+        virtual_now: "2026-12-21T10:00:00Z",
+        payload: { ticket_id: ticketId, order_id: orderId },
+      });
+      assert.equal(res.body.status, "handled");
+      assert.match(res.body.summary, /BR-6/);
+      assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+      assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+      const reply = calls.find((c) => c.tool === "helpdesk_reply").args.text;
+      assert.match(reply, /photo/i);
+      assert.ok(reply.endsWith("The Larkspur Pantry team"));
+      assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "pending");
+    }
+
+    assert.equal(hasClearPhotoEvidence({ text: "I attached a photo" }), false);
+    assert.equal(hasClearPhotoEvidence({ text: "Spoiled soup, no photo yet" }), false);
+    assert.equal(hasClearPhotoEvidence({ text: "See https://img.example.com/soup.jpg" }), true);
+    assert.equal(hasClearPhotoEvidence({ attachments: [{ type: "image/jpeg", url: "https://x/a.jpg" }] }), true);
+  });
+
+  it("AC-13: spoiled item with photo issues store credit (never card refund) even if customer demands card refund", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-sp": {
+          ticket_id: "T-sp",
+          customer: "cust-5",
+          order_id: "O-sp",
+          text: "The curry is spoiled, I want a card refund immediately! https://cdn.example.com/curry.jpg",
+          meal_price: 1800,
+        },
+      },
+      orders: { "O-sp": { order_id: "O-sp", customer: "cust-5", total: 4500 } },
+      payments: { "O-sp": { paid: 4500, remaining: 4500 } },
+    });
+
+    const res = await postDeliver(baseUrl, {
+      request_id: "req-ac13",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-sp", order_id: "O-sp" },
+    });
+    assert.equal(res.body.status, "handled");
+    assert.match(res.body.summary, /FR-6/);
+    assert.match(res.body.summary, /BR-6/);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    const credit = calls.find((c) => c.tool === "payments_issue_credit");
+    assert.equal(credit.args.amount, 1800);
+    const reply = calls.find((c) => c.tool === "helpdesk_reply").args.text;
+    assert.match(reply, /store credit/i);
+    assert.ok(reply.endsWith("The Larkspur Pantry team"));
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "solved");
+  });
+
+  it("AC-20: holds final_sale and gift_card orders and gates >= 30000 store credit via #accounts", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-fs": { ticket_id: "T-fs", customer: "cust-6", order_id: "O-fs", text: "Missing soup", meal_price: 1500 },
+        "T-gc": { ticket_id: "T-gc", customer: "cust-6", order_id: "O-gc", text: "Spoiled soup", has_photo: true, meal_price: 1500 },
+        "T-sc300": { ticket_id: "T-sc300", customer: "cust-6", order_id: "O-sc300", text: "Spoiled catering tray", has_photo: true, meal_price: 30000 },
+      },
+      orders: {
+        "O-fs": { order_id: "O-fs", customer: "cust-6", total: 4500, final_sale: true, gift_card: false },
+        "O-gc": { order_id: "O-gc", customer: "cust-6", total: 4500, final_sale: false, gift_card: true },
+        "O-sc300": { order_id: "O-sc300", customer: "cust-6", total: 40000, final_sale: false, gift_card: false },
+      },
+      payments: {
+        "O-fs": { paid: 4500, remaining: 4500 },
+        "O-gc": { paid: 4500, remaining: 4500 },
+        "O-sc300": { paid: 40000, remaining: 40000 },
+      },
+    });
+
+    for (const [reqId, ticketId, orderId] of [["r-fs", "T-fs", "O-fs"], ["r-gc", "T-gc", "O-gc"]]) {
+      calls.length = 0;
+      const res = await postDeliver(baseUrl, {
+        request_id: reqId,
+        kind: "ticket.created",
+        virtual_now: "2026-12-21T10:00:00Z",
+        payload: { ticket_id: ticketId, order_id: orderId },
+      });
+      assert.equal(res.body.status, "handled");
+      assert.match(res.body.summary, /BR-10/);
+      assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+      assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+      assert.equal(calls.find((c) => c.tool === "teamchat_post").args.channel, "accounts");
+      assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "pending");
+    }
+
+    calls.length = 0;
+    const scRes = await postDeliver(baseUrl, {
+      request_id: "r-sc300",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-sc300", order_id: "O-sc300" },
+    });
+    assert.equal(scRes.body.status, "deferred");
+    assert.match(scRes.body.summary, /BR-10/);
+    assert.equal(calls.filter((c) => c.tool === "payments_issue_credit").length, 0);
+    const apr = calls.find((c) => c.tool === "teamchat_request_approval");
+    assert.equal(apr.args.channel, "accounts");
+    assert.equal(apr.args.amount, 30000);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "pending");
+  });
+
+  it("AC-21: escalates indeterminate meal price without guessing from order.total, and resolves priced order.items", async () => {
+    const { baseUrl, calls } = await setupWorld({
+      tickets: {
+        "T-ind": { ticket_id: "T-ind", customer: "cust-7", order_id: "O-ind", text: "One of my meals was missing" },
+        "T-item": { ticket_id: "T-item", customer: "cust-7", order_id: "O-item", text: "The Mushroom Risotto was missing from my box" },
+      },
+      orders: {
+        "O-ind": { order_id: "O-ind", customer: "cust-7", total: 6000 },
+        "O-item": {
+          order_id: "O-item",
+          customer: "cust-7",
+          total: 3200,
+          items: [
+            { name: "Mushroom Risotto", price: 1400 },
+            { name: "Tomato Soup", price: 1800 },
+          ],
+        },
+      },
+      payments: {
+        "O-ind": { paid: 6000, remaining: 6000 },
+        "O-item": { paid: 3200, remaining: 3200 },
+      },
+    });
+
+    const ind = await postDeliver(baseUrl, {
+      request_id: "req-ac21-ind",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-ind", order_id: "O-ind" },
+    });
+    assert.equal(ind.body.status, "handled");
+    assert.match(ind.body.summary, /BR-12/);
+    assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 0);
+    assert.equal(calls.find((c) => c.tool === "teamchat_post").args.channel, "accounts");
+    assert.match(calls.find((c) => c.tool === "helpdesk_reply").args.text, /accounts team/i);
+    assert.equal(calls.find((c) => c.tool === "helpdesk_set_status").args.status, "pending");
+
+    calls.length = 0;
+    const matched = await postDeliver(baseUrl, {
+      request_id: "req-ac21-item",
+      kind: "ticket.created",
+      virtual_now: "2026-12-21T10:00:00Z",
+      payload: { ticket_id: "T-item", order_id: "O-item" },
+    });
+    assert.equal(matched.body.status, "handled");
+    assert.equal(calls.find((c) => c.tool === "payments_refund").args.amount, 1400);
+
+    assert.equal(resolveMealAmount({ ticket: { meal_price: 1500, refund_amount: 2000 }, order: {} }).amount, null);
+  });
+});

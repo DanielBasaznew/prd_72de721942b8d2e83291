@@ -1,3 +1,4 @@
+import { handleApprovalDecided } from "./approvalDecided.js";
 import { handleRefundSettled } from "./refundSettled.js";
 import { handleTicketCreated } from "./ticketCreated.js";
 
@@ -42,7 +43,7 @@ function unimplementedHandler({ envelope }) {
 export function createHandlers(overrides = {}) {
   return {
     "ticket.created": handleTicketCreated,
-    "approval.decided": unimplementedHandler,
+    "approval.decided": handleApprovalDecided,
     "refund.settled": handleRefundSettled,
     "schedule.packing_report": unimplementedHandler,
     ...overrides,
